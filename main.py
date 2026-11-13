@@ -1,236 +1,411 @@
-import os, re, json, asyncio, logging
+"""Telegram control plane for Twitch AI Viewer and live notifications."""
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
 import httpx
-from telegram import Update
+from telegram import BotCommand, MenuButtonCommands, Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger("controller")
 
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
+DATA_FILE = Path(os.environ.get("NOTIFICATION_DATA_FILE", str(DATA_DIR / "notifications.json")))
+PROMPT_FILE = Path(os.environ.get("SYSTEM_PROMPT_FILE", str(DATA_DIR / "system_prompt.txt")))
+BLOCKLIST_FILE = Path(os.environ.get("BLOCKLIST_FILE", str(DATA_DIR / "blocklist.txt")))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+CLIENT_ID = os.environ.get("TWITCH_CLIENT_ID", "").strip()
+CLIENT_SECRET = os.environ.get("TWITCH_CLIENT_SECRET", "").strip()
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-CLIENT_ID = os.environ["TWITCH_CLIENT_ID"]
-CLIENT_SECRET = os.environ["TWITCH_CLIENT_SECRET"]
-DATA_FILE = "data.json"
 
+PROMPT_SOURCE = BASE_DIR / "prompts" / "system_prompt.txt"
+BLOCKLIST_SOURCE = BASE_DIR / "prompts" / "blocklist.txt"
+viewer_process = None
+auth_process = None
+watcher_task = None
+app_token = {"value": None}
 data = {"subs": {}, "live": {}}
-if os.path.exists(DATA_FILE):
-    data = json.load(open(DATA_FILE, encoding="utf-8"))
+
+
+def ensure_runtime_files():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    for target, source in ((PROMPT_FILE, PROMPT_SOURCE), (BLOCKLIST_FILE, BLOCKLIST_SOURCE)):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists() and source.exists():
+            shutil.copyfile(source, target)
+    if DATA_FILE.exists():
+        try:
+            loaded = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data.update(loaded)
+        except (OSError, json.JSONDecodeError) as exc:
+            log.error("Не удалось прочитать файл подписок: %s", type(exc).__name__)
+
 
 def save():
-    json.dump(data, open(DATA_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DATA_FILE.with_suffix(DATA_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, DATA_FILE)
 
-def parse_login(text):
-    text = text.strip().lower()
-    m = re.search(r"twitch\.tv/([a-z0-9_]+)", text)
-    return m.group(1) if m else text.lstrip("@")
 
-_token = {"value": None}
+def parse_login(value):
+    value = value.strip().lower()
+    match = re.search(r"twitch\.tv/([a-z0-9_]+)", value)
+    return match.group(1) if match else value.lstrip("@").strip()
+
+
+def is_admin(update):
+    return bool(update.effective_user and ADMIN_ID and update.effective_user.id == ADMIN_ID)
+
+
+async def require_admin(update):
+    if is_admin(update):
+        return True
+    if update.effective_message:
+        await update.effective_message.reply_text("Эта команда доступна только владельцу бота.")
+    return False
+
 
 async def get_app_token(client):
-    r = await client.post("https://id.twitch.tv/oauth2/token", params={
-        "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
-        "grant_type": "client_credentials"})
-    _token["value"] = r.json()["access_token"]
+    if not CLIENT_ID or not CLIENT_SECRET:
+        raise RuntimeError("В Railway не заданы TWITCH_CLIENT_ID и TWITCH_CLIENT_SECRET.")
+    response = await client.post("https://id.twitch.tv/oauth2/token", params={
+        "client_id": CLIENT_ID,
+        "client_secret": CLIENT_SECRET,
+        "grant_type": "client_credentials",
+    })
+    response.raise_for_status()
+    app_token["value"] = response.json()["access_token"]
+
 
 async def fetch_live(logins):
-    result = set()
+    live = set()
     async with httpx.AsyncClient(timeout=15) as client:
-        if not _token["value"]:
+        if not app_token["value"]:
             await get_app_token(client)
-        for i in range(0, len(logins), 100):
-            chunk = logins[i:i+100]
-            params = [("user_login", l) for l in chunk]
-            headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {_token['value']}"}
-            r = await client.get("https://api.twitch.tv/helix/streams", params=params, headers=headers)
-            if r.status_code == 401:
+        for offset in range(0, len(logins), 100):
+            chunk = logins[offset:offset + 100]
+            params = [("user_login", login) for login in chunk]
+            headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {app_token['value']}"}
+            response = await client.get("https://api.twitch.tv/helix/streams", params=params, headers=headers)
+            if response.status_code == 401:
                 await get_app_token(client)
-                continue
-            for s in r.json().get("data", []):
-                result.add(s["user_login"].lower())
-    return result
+                headers["Authorization"] = f"Bearer {app_token['value']}"
+                response = await client.get("https://api.twitch.tv/helix/streams", params=params, headers=headers)
+            response.raise_for_status()
+            for stream in response.json().get("data", []):
+                live.add(stream["user_login"].lower())
+    return live
+
 
 async def watcher(app):
     while True:
         try:
-            logins = list(data["subs"].keys())
+            logins = list(data.get("subs", {}).keys())
             if logins:
                 live_now = await fetch_live(logins)
                 for login in logins:
-                    was = data["live"].get(login, False)
-                    now = login in live_now
-                    if now and not was:
-                        for chat_id in data["subs"][login]:
+                    was_live = data.setdefault("live", {}).get(login, False)
+                    is_live = login in live_now
+                    if is_live and not was_live:
+                        for chat_id in list(data["subs"].get(login, [])):
                             await app.bot.send_message(chat_id,
                                 f"🔴 {login} начал стрим!\nhttps://twitch.tv/{login}")
-                    data["live"][login] = now
+                    data["live"][login] = is_live
                 save()
-        except Exception as e:
-            logging.error(f"watcher: {e}")
+        except Exception as exc:
+            log.error("Ошибка проверки стримов: %s", type(exc).__name__)
         await asyncio.sleep(30)
 
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "Команды:\n/watch ник_или_ссылка — следить за стримером\n"
-        "/unwatch ник — перестать\n/list — мои подписки")
+    await update.effective_message.reply_text(
+        "Управление Twitch AI Viewer:\n"
+        "/viewer_auth — подключить Twitch-аккаунт\n"
+        "/viewer_on и /viewer_off — запустить или остановить анализ чата\n"
+        "/viewer_status — статус бота\n"
+        "/getprompt и /setprompt — посмотреть или изменить промпт\n\n"
+        "Уведомления о стримах: /watch, /unwatch, /list.\n"
+        "Список команд доступен через меню слева от поля ввода.")
+
+
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await cmd_start(update, ctx)
+
 
 async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
-        await update.message.reply_text("Напиши: /watch ник или ссылку")
+        await update.effective_message.reply_text("Формат: /watch ник_стримера или ссылка на Twitch")
         return
     login = parse_login(ctx.args[0])
     chat_id = update.effective_chat.id
-    subs = data["subs"].setdefault(login, [])
-    if chat_id not in subs:
-        subs.append(chat_id)
+    subscribers = data.setdefault("subs", {}).setdefault(login, [])
+    if chat_id not in subscribers:
+        subscribers.append(chat_id)
     save()
-    await update.message.reply_text(f"Слежу за {login}. Пришлю сообщение, когда он выйдет в эфир.")
+    await update.effective_message.reply_text(f"Слежу за {login}; напишу, когда начнётся стрим.")
+
 
 async def cmd_unwatch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ctx.args:
+        await update.effective_message.reply_text("Формат: /unwatch ник_стримера")
         return
     login = parse_login(ctx.args[0])
     chat_id = update.effective_chat.id
-    if login in data["subs"] and chat_id in data["subs"][login]:
-        data["subs"][login].remove(chat_id)
-        if not data["subs"][login]:
-            del data["subs"][login]
+    subscribers = data.setdefault("subs", {}).get(login, [])
+    if chat_id in subscribers:
+        subscribers.remove(chat_id)
+        if not subscribers:
+            data["subs"].pop(login, None)
         save()
-    await update.message.reply_text(f"Больше не слежу за {login}.")
+    await update.effective_message.reply_text(f"Уведомления о {login} отключены.")
+
 
 async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
-    mine = [l for l, ids in data["subs"].items() if chat_id in ids]
-    await update.message.reply_text("Твои подписки:\n" + "\n".join(mine) if mine else "Подписок нет.")
+    mine = [login for login, ids in data.get("subs", {}).items() if chat_id in ids]
+    await update.effective_message.reply_text(
+        "Твои подписки:\n" + "\n".join(mine) if mine else "Подписок пока нет.")
 
-import time
-import google.generativeai as genai
-from twitchio.ext import commands as tcommands
-from telegram.ext import MessageHandler, filters
 
-genai.configure(api_key=os.environ["GEMINI_API_KEY"])
-MAX_BOTS = 4
+def viewer_env():
+    env = os.environ.copy()
+    env["DATA_DIR"] = str(DATA_DIR)
+    env["SYSTEM_PROMPT_FILE"] = str(PROMPT_FILE)
+    env["BLOCKLIST_FILE"] = str(BLOCKLIST_FILE)
+    env["LOG_FILE"] = str(DATA_DIR / "bot.log")
+    return env
 
-data.setdefault("bots", {})
-running = {}
 
-class ChatBot(tcommands.Bot):
-    def __init__(self, bot_id, cfg):
-        super().__init__(token=cfg["oauth"], prefix="!", initial_channels=[cfg["channel"]])
-        self.cfg = cfg
-        self.bot_id = bot_id
-        self.history = []
-        self.last_reply = 0
-        self.model = genai.GenerativeModel(
-            "gemini-1.5-flash", system_instruction=cfg["prompt"])
+def viewer_missing_settings():
+    required = ("GEMINI_API_KEY", "TWITCH_CLIENT_ID", "TWITCH_BOT_USERNAME", "TWITCH_CHANNEL")
+    return [name for name in required if not os.environ.get(name, "").strip()]
 
-    async def event_message(self, message):
-        if message.echo or not message.content:
-            return
-        self.history.append(f"{message.author.name}: {message.content}")
-        self.history = self.history[-20:]
-        now = time.time()
-        if now - self.last_reply < 8:
-            return
-        prompt = ("Вот последние сообщения чата:\n" + "\n".join(self.history) +
-                  "\n\nЕсли в чате идёт живой диалог, коротко ответь в своём характере. "
-                  "Если диалога нет, ответь ровно словом SKIP.")
-        try:
-            resp = await asyncio.to_thread(self.model.generate_content, prompt)
-            text = resp.text.strip()
-            if text and text != "SKIP":
-                self.last_reply = now
-                await message.channel.send(text[:400])
-                self.history.append(f"{self.cfg['nick']}: {text}")
-        except Exception as e:
-            logging.error(f"gemini {self.bot_id}: {e}")
 
-async def start_bot(bot_id):
-    cfg = data["bots"][bot_id]
-    bot = ChatBot(bot_id, cfg)
-    task = asyncio.create_task(bot.start())
-    running[bot_id] = (bot, task)
+async def launch_viewer():
+    global viewer_process
+    if viewer_process and viewer_process.returncode is None:
+        return False
+    missing = viewer_missing_settings()
+    if missing:
+        raise RuntimeError("В Railway не заданы переменные: " + ", ".join(missing))
+    if not (DATA_DIR / "tokens.json").exists():
+        raise RuntimeError("Сначала подключи Twitch командой /viewer_auth.")
+    viewer_process = await asyncio.create_subprocess_exec(
+        sys.executable, "-u", str(BASE_DIR / "bot.py"),
+        cwd=str(BASE_DIR), env=viewer_env())
+    return True
 
-async def stop_bot(bot_id):
-    if bot_id in running:
-        bot, task = running.pop(bot_id)
-        await bot.close()
-        task.cancel()
 
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
-
-async def cmd_addbot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        await update.message.reply_text("Добавлять ботов может только владелец.")
-        return
-    if len(ctx.args) < 4:
-        await update.message.reply_text(
-            "Формат: /addbot имя ник_бота oauth_токен канал_стримера\n"
-            "Потом промпт характера отдельной командой: /setprompt имя текст")
-        return
-    name, nick, oauth, channel = ctx.args[:4]
-    if len(data["bots"]) >= MAX_BOTS and name not in data["bots"]:
-        await update.message.reply_text(f"Максимум {MAX_BOTS} ботов.")
-        return
-    if not oauth.startswith("oauth:"):
-        oauth = "oauth:" + oauth
-    data["bots"][name] = {"nick": nick, "oauth": oauth,
-        "channel": parse_login(channel), "prompt": "Ты дружелюбный зритель чата."}
-    save()
-    await update.message.reply_text(f"Бот {name} добавлен. Запуск: /on {name}")
+async def stop_viewer():
+    global viewer_process
+    proc = viewer_process
+    if not proc or proc.returncode is not None:
+        viewer_process = None
+        return False
+    proc.terminate()
     try:
-        await update.message.delete()
-    except Exception:
-        pass
+        await asyncio.wait_for(proc.wait(), timeout=10)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+    viewer_process = None
+    return True
+
+
+async def cmd_viewer_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await require_admin(update):
+        return
+    try:
+        started = await launch_viewer()
+        await update.effective_message.reply_text(
+            "Twitch AI Viewer запускается. Команда /viewer_status покажет состояние."
+            if started else "Twitch AI Viewer уже запущен.")
+    except Exception as exc:
+        await update.effective_message.reply_text(str(exc))
+
+
+async def cmd_viewer_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await require_admin(update):
+        return
+    stopped = await stop_viewer()
+    await update.effective_message.reply_text("Twitch AI Viewer остановлен." if stopped
+                                              else "Twitch AI Viewer сейчас не запущен.")
+
+
+async def cmd_viewer_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await require_admin(update):
+        return
+    if viewer_process and viewer_process.returncode is None:
+        status = "запущен"
+    elif viewer_process:
+        status = f"завершился с кодом {viewer_process.returncode}"
+    else:
+        status = "остановлен"
+    auth_status = "идёт авторизация Twitch" if auth_process and auth_process.returncode is None else "Twitch не авторизуется"
+    await update.effective_message.reply_text(f"AI Viewer: {status}. {auth_status}.")
+
+
+async def _forward_auth_output(proc, chat_id, telegram_bot):
+    global auth_process
+    try:
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace").strip()
+            if line:
+                await telegram_bot.send_message(chat_id, line[:3900])
+        code = await proc.wait()
+        await telegram_bot.send_message(
+            chat_id,
+            "Авторизация Twitch завершилась успешно." if code == 0
+            else f"Авторизация Twitch завершилась с ошибкой (код {code}). Проверь логи Railway.")
+    except Exception as exc:
+        log.error("Не удалось передать статус авторизации в Telegram: %s", type(exc).__name__)
+    finally:
+        if auth_process is proc:
+            auth_process = None
+
+
+async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global auth_process
+    if not await require_admin(update):
+        return
+    if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
+        await update.effective_message.reply_text("Сначала добавь TWITCH_CLIENT_ID в переменные Railway.")
+        return
+    if auth_process and auth_process.returncode is None:
+        await update.effective_message.reply_text("Авторизация уже идёт; проверь сообщения выше.")
+        return
+    try:
+        auth_process = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", str(BASE_DIR / "auth.py"),
+            cwd=str(BASE_DIR), env=viewer_env(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        await update.effective_message.reply_text(
+            "Начинаю безопасное подключение Twitch. Следуй инструкции и коду, которые пришлю следующим сообщением.")
+        asyncio.create_task(_forward_auth_output(auth_process, update.effective_chat.id, ctx.bot))
+    except Exception as exc:
+        auth_process = None
+        await update.effective_message.reply_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
+
+
+async def cmd_getprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await require_admin(update):
+        return
+    try:
+        prompt = PROMPT_FILE.read_text(encoding="utf-8")
+    except OSError:
+        await update.effective_message.reply_text("Файл промпта пока не найден.")
+        return
+    for offset in range(0, len(prompt), 3800):
+        await update.effective_message.reply_text(prompt[offset:offset + 3800])
+
 
 async def cmd_setprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID or len(ctx.args) < 2:
+    if not await require_admin(update):
         return
-    name = ctx.args[0]
-    if name in data["bots"]:
-        data["bots"][name]["prompt"] = " ".join(ctx.args[1:])
-        save()
-        await update.message.reply_text("Промпт обновлён. Перезапусти бота: /off и /on")
+    text = update.effective_message.text or ""
+    prompt = text.partition(" ")[2].strip()
+    if not prompt:
+        await update.effective_message.reply_text("Формат: /setprompt новый текст промпта")
+        return
+    PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROMPT_FILE.write_text(prompt + "\n", encoding="utf-8")
+    if viewer_process and viewer_process.returncode is None:
+        await stop_viewer()
+        try:
+            await launch_viewer()
+            reply = "Промпт сохранён. Перезапустил AI Viewer с новыми настройками."
+        except Exception as exc:
+            reply = f"Промпт сохранён, но бот не запустился: {exc}"
+    else:
+        reply = "Промпт сохранён. Новая версия применится при /viewer_on."
+    await update.effective_message.reply_text(reply)
 
-async def cmd_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID or not ctx.args:
-        return
-    name = ctx.args[0]
-    if name not in data["bots"]:
-        await update.message.reply_text("Такого бота нет.")
-        return
-    await start_bot(name)
-    await update.message.reply_text(f"{name} запущен.")
 
-async def cmd_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID or not ctx.args:
+async def cmd_resetprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await require_admin(update):
         return
-    await stop_bot(ctx.args[0])
-    await update.message.reply_text(f"{ctx.args[0]} остановлен.")
-
-async def cmd_bots(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
+    if not PROMPT_SOURCE.exists():
+        await update.effective_message.reply_text("Исходный промпт не найден в проекте.")
         return
-    lines = [f"{n}: канал {c['channel']}, {'работает' if n in running else 'выключен'}"
-             for n, c in data["bots"].items()]
-    await update.message.reply_text("\n".join(lines) if lines else "Ботов пока нет.")
+    shutil.copyfile(PROMPT_SOURCE, PROMPT_FILE)
+    if viewer_process and viewer_process.returncode is None:
+        await stop_viewer()
+        try:
+            await launch_viewer()
+            reply = "Исходный промпт восстановлен; AI Viewer перезапущен."
+        except Exception as exc:
+            reply = f"Промпт восстановлен, но бот не запустился: {exc}"
+    else:
+        reply = "Исходный промпт восстановлен."
+    await update.effective_message.reply_text(reply)
 
-async def post_init(app):
-    asyncio.create_task(watcher(app))
-    for name in data["bots"]:
-        if data["bots"][name].get("autostart", True):
-            await start_bot(name)
+
+COMMANDS = [
+    BotCommand("start", "Открыть управление ботом"),
+    BotCommand("help", "Показать список команд"),
+    BotCommand("viewer_auth", "Подключить Twitch"),
+    BotCommand("viewer_on", "Запустить AI Viewer"),
+    BotCommand("viewer_off", "Остановить AI Viewer"),
+    BotCommand("viewer_status", "Проверить состояние AI Viewer"),
+    BotCommand("getprompt", "Показать текущий промпт"),
+    BotCommand("setprompt", "Изменить промпт"),
+    BotCommand("resetprompt", "Восстановить исходный промпт"),
+    BotCommand("watch", "Следить за стримером"),
+    BotCommand("unwatch", "Отключить уведомления"),
+    BotCommand("list", "Показать подписки"),
+]
+
+
+async def post_init(app: Application):
+    global watcher_task
+    await app.bot.set_my_commands(COMMANDS)
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    watcher_task = asyncio.create_task(watcher(app), name="stream-notifications")
+
+
+async def post_shutdown(app: Application):
+    global watcher_task, auth_process
+    if watcher_task:
+        watcher_task.cancel()
+        await asyncio.gather(watcher_task, return_exceptions=True)
+    await stop_viewer()
+    if auth_process and auth_process.returncode is None:
+        auth_process.terminate()
+        try:
+            await asyncio.wait_for(auth_process.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            auth_process.kill()
+            await auth_process.wait()
+
 
 def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("watch", cmd_watch))
-    app.add_handler(CommandHandler("unwatch", cmd_unwatch))
-    app.add_handler(CommandHandler("list", cmd_list))
-    app.add_handler(CommandHandler("addbot", cmd_addbot))
-    app.add_handler(CommandHandler("setprompt", cmd_setprompt))
-    app.add_handler(CommandHandler("on", cmd_on))
-    app.add_handler(CommandHandler("off", cmd_off))
-    app.add_handler(CommandHandler("bots", cmd_bots))
+    ensure_runtime_files()
+    app = (Application.builder().token(TELEGRAM_TOKEN)
+           .post_init(post_init).post_shutdown(post_shutdown).build())
+    for command, callback in (
+        ("start", cmd_start), ("help", cmd_help),
+        ("watch", cmd_watch), ("unwatch", cmd_unwatch), ("list", cmd_list),
+        ("viewer_auth", cmd_viewer_auth), ("viewer_on", cmd_viewer_on),
+        ("viewer_off", cmd_viewer_off), ("viewer_status", cmd_viewer_status),
+        ("getprompt", cmd_getprompt), ("setprompt", cmd_setprompt),
+        ("resetprompt", cmd_resetprompt),
+    ):
+        app.add_handler(CommandHandler(command, callback))
     app.run_polling()
+
 
 if __name__ == "__main__":
     main()
