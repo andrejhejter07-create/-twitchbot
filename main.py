@@ -46,11 +46,13 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 
 PROMPT_SOURCE = BASE_DIR / "prompts" / "system_prompt.txt"
 BLOCKLIST_SOURCE = BASE_DIR / "prompts" / "blocklist.txt"
-viewer_process = None
-auth_process = None
+viewer_processes = {}
+auth_processes = {}
+bot_configs = {}
 watcher_task = None
 app_token = {"value": None}
 data = {"subs": {}, "live": {}}
+BOT_CONFIG_FILE = DATA_DIR / "bots.json"
 
 
 def ensure_runtime_files():
@@ -66,6 +68,8 @@ def ensure_runtime_files():
                 data.update(loaded)
         except (OSError, json.JSONDecodeError) as exc:
             log.error("Не удалось прочитать файл подписок: %s", type(exc).__name__)
+
+    load_bot_configs()
 
 
 def save():
@@ -193,40 +197,103 @@ async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Твои подписки:\n" + "\n".join(mine) if mine else "Подписок пока нет.")
 
 
-def viewer_env():
+def _valid_bot_name(value):
+    value = value.strip().lower()
+    return bool(re.fullmatch(r"[a-z0-9_-]{1,24}", value))
+
+
+def _bot_token_path(name):
+    return DATA_DIR / ("tokens.json" if name == "default" else f"tokens_{name}.json")
+
+
+def load_bot_configs():
+    if BOT_CONFIG_FILE.exists():
+        try:
+            loaded = json.loads(BOT_CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                bot_configs.update({k: v for k, v in loaded.items()
+                                    if _valid_bot_name(k) and isinstance(v, dict)})
+        except (OSError, json.JSONDecodeError) as exc:
+            log.error("Не удалось прочитать список Twitch-профилей: %s", type(exc).__name__)
+    if "default" not in bot_configs:
+        bot_configs["default"] = {
+            "username": os.environ.get("TWITCH_BOT_USERNAME", "").strip().lstrip("@").lower(),
+            "channels": [parse_login(x) for x in os.environ.get("TWITCH_CHANNEL", "").split(",") if x.strip()],
+        }
+        save_bot_configs()
+
+
+def save_bot_configs():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = BOT_CONFIG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(bot_configs, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, BOT_CONFIG_FILE)
+
+
+def viewer_env(name):
+    cfg = bot_configs[name]
     env = os.environ.copy()
     env["DATA_DIR"] = str(DATA_DIR)
     env["SYSTEM_PROMPT_FILE"] = str(PROMPT_FILE)
     env["BLOCKLIST_FILE"] = str(BLOCKLIST_FILE)
-    env["LOG_FILE"] = str(DATA_DIR / "bot.log")
+    env["TWITCH_BOT_USERNAME"] = cfg.get("username", "")
+    env["TWITCH_CHANNEL"] = ",".join(cfg.get("channels", []))
+    env["TWITCH_TOKEN_FILE"] = str(_bot_token_path(name))
+    env["DB_FILE"] = str(DATA_DIR / ("bot.db" if name == "default" else f"bot_{name}.db"))
+    env["LOG_FILE"] = str(DATA_DIR / ("bot.log" if name == "default" else f"bot_{name}.log"))
     return env
 
 
-def viewer_missing_settings():
-    required = ("GEMINI_API_KEY", "TWITCH_CLIENT_ID", "TWITCH_BOT_USERNAME", "TWITCH_CHANNEL")
-    return [name for name in required if not os.environ.get(name, "").strip()]
+def token_status(name):
+    path = _bot_token_path(name)
+    if not path.exists():
+        return "Twitch: токен ещё не сохранён; выполни /viewer_auth " + name
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        login = saved.get("login") or "аккаунт не определён"
+        scopes = ", ".join(saved.get("scopes") or [])
+        suffix = f"; права: {scopes}" if scopes else ""
+        return f"Twitch: токен сохранён для {login}{suffix}. Проверка будет при запуске."
+    except (OSError, json.JSONDecodeError):
+        return "Twitch: файл токена повреждён; повтори /viewer_auth " + name
 
 
-async def launch_viewer():
-    global viewer_process
-    if viewer_process and viewer_process.returncode is None:
+def viewer_missing_settings(name):
+    cfg = bot_configs[name]
+    missing = []
+    if not os.environ.get("GEMINI_API_KEY", "").strip():
+        missing.append("GEMINI_API_KEY")
+    if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
+        missing.append("TWITCH_CLIENT_ID")
+    if not cfg.get("username"):
+        missing.append(f"имя Twitch для профиля {name} (/addbot)")
+    if not cfg.get("channels"):
+        missing.append(f"канал стримера для профиля {name} (/setchannel)")
+    return missing
+
+
+async def launch_viewer(name="default"):
+    if name not in bot_configs:
+        raise RuntimeError(f"Профиль {name} не найден. Сначала выполни /addbot {name} twitch_login.")
+    current = viewer_processes.get(name)
+    if current and current.returncode is None:
         return False
-    missing = viewer_missing_settings()
+    missing = viewer_missing_settings(name)
     if missing:
-        raise RuntimeError("В Railway не заданы переменные: " + ", ".join(missing))
-    if not (DATA_DIR / "tokens.json").exists():
-        raise RuntimeError("Сначала подключи Twitch командой /viewer_auth.")
-    viewer_process = await asyncio.create_subprocess_exec(
+        raise RuntimeError("Не заданы настройки: " + ", ".join(missing))
+    if not _bot_token_path(name).exists():
+        raise RuntimeError(f"Сначала подключи Twitch командой /viewer_auth {name}.")
+    proc = await asyncio.create_subprocess_exec(
         sys.executable, "-u", str(BASE_DIR / "bot.py"),
-        cwd=str(BASE_DIR), env=viewer_env())
+        cwd=str(BASE_DIR), env=viewer_env(name))
+    viewer_processes[name] = proc
     return True
 
 
-async def stop_viewer():
-    global viewer_process
-    proc = viewer_process
+async def stop_viewer(name):
+    proc = viewer_processes.get(name)
     if not proc or proc.returncode is not None:
-        viewer_process = None
+        viewer_processes.pop(name, None)
         return False
     proc.terminate()
     try:
@@ -234,45 +301,117 @@ async def stop_viewer():
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-    viewer_process = None
+    viewer_processes.pop(name, None)
     return True
 
 
-async def cmd_viewer_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await require_admin(update):
+async def cmd_addbot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if len(ctx.args) < 2:
+        await update.effective_message.reply_text("Формат: /addbot имя_профиля twitch_login")
         return
+    name = ctx.args[0].strip().lower()
+    username = ctx.args[1].strip().lstrip("@").lower()
+    if not _valid_bot_name(name) or name == "default":
+        await update.effective_message.reply_text("Имя профиля: 1–24 символа a-z, 0-9, _ или -; default занято.")
+        return
+    if not re.fullmatch(r"[a-z0-9_]{1,25}", username):
+        await update.effective_message.reply_text("Укажи логин Twitch, например /addbot second my_twitch_login.")
+        return
+    if name in bot_configs:
+        await update.effective_message.reply_text(f"Профиль {name} уже существует.")
+        return
+    bot_configs[name] = {"username": username, "channels": []}
+    save_bot_configs()
+    await update.effective_message.reply_text(
+        f"Профиль {name} создан для Twitch-аккаунта {username}. "
+        f"Теперь выбери канал: /setchannel {name} streamer_login, затем /viewer_auth {name}.")
+
+
+async def cmd_setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if len(ctx.args) < 2:
+        await update.effective_message.reply_text("Формат: /setchannel имя_профиля streamer_login[,другой_канал]")
+        return
+    name = ctx.args[0].strip().lower()
+    if name not in bot_configs:
+        await update.effective_message.reply_text(f"Профиль {name} не найден. Создай его командой /addbot.")
+        return
+    raw = " ".join(ctx.args[1:])
+    channels = list(dict.fromkeys(parse_login(x) for x in raw.split(",") if x.strip()))
+    if not channels or any(not re.fullmatch(r"[a-z0-9_]{1,25}", ch) for ch in channels):
+        await update.effective_message.reply_text("Не распознал канал. Укажи Twitch-логин или ссылку на канал.")
+        return
+    bot_configs[name]["channels"] = channels
+    save_bot_configs()
+    running = viewer_processes.get(name)
+    if running and running.returncode is None:
+        await stop_viewer(name)
+        try:
+            await launch_viewer(name)
+            result = "Канал сохранён; профиль перезапущен с новой настройкой."
+        except Exception as exc:
+            result = f"Канал сохранён, но профиль не запустился: {exc}"
+    else:
+        result = "Канал сохранён. Профиль подключится к нему при /viewer_on " + name
+    await update.effective_message.reply_text(result)
+
+
+def profile_status(name):
+    cfg = bot_configs[name]
+    proc = viewer_processes.get(name)
+    if proc and proc.returncode is None:
+        running = "запущен"
+    elif proc:
+        running = f"завершился с кодом {proc.returncode}"
+    else:
+        running = "остановлен"
+    auth = auth_processes.get(name)
+    auth_text = "идёт авторизация" if auth and auth.returncode is None else "авторизация не запущена"
+    channels = ", ".join(cfg.get("channels", [])) or "канал не выбран"
+    return f"{name}: Twitch {cfg.get('username') or 'не задан'}, каналы {channels}; AI Viewer {running}; {auth_text}.\n{token_status(name)}"
+
+
+async def cmd_bots(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not bot_configs:
+        await update.effective_message.reply_text("Профилей пока нет.")
+        return
+    await update.effective_message.reply_text("\n\n".join(profile_status(name) for name in bot_configs))
+
+
+async def cmd_viewer_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    name = ctx.args[0].strip().lower() if ctx.args else "default"
     try:
-        started = await launch_viewer()
+        started = await launch_viewer(name)
         await update.effective_message.reply_text(
-            "Twitch AI Viewer запускается. Команда /viewer_status покажет состояние."
-            if started else "Twitch AI Viewer уже запущен.")
+            f"Профиль {name} запускается. Состояние: /viewer_status {name}"
+            if started else f"Профиль {name} уже запущен.")
     except Exception as exc:
         await update.effective_message.reply_text(str(exc))
 
 
 async def cmd_viewer_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await require_admin(update):
-        return
-    stopped = await stop_viewer()
-    await update.effective_message.reply_text("Twitch AI Viewer остановлен." if stopped
-                                              else "Twitch AI Viewer сейчас не запущен.")
+    name = ctx.args[0].strip().lower() if ctx.args else "default"
+    if name == "all":
+        names = list(viewer_processes)
+        stopped = [n for n in names if await stop_viewer(n)]
+        reply = "Остановлены: " + (", ".join(stopped) or "ни один профиль не работал.")
+    else:
+        stopped = await stop_viewer(name)
+        reply = f"Профиль {name} остановлен." if stopped else f"Профиль {name} сейчас не запущен."
+    await update.effective_message.reply_text(reply)
 
 
 async def cmd_viewer_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await require_admin(update):
+    if ctx.args:
+        name = ctx.args[0].strip().lower()
+        if name not in bot_configs:
+            await update.effective_message.reply_text(f"Профиль {name} не найден. Список: /bots")
+            return
+        await update.effective_message.reply_text(profile_status(name))
         return
-    if viewer_process and viewer_process.returncode is None:
-        status = "запущен"
-    elif viewer_process:
-        status = f"завершился с кодом {viewer_process.returncode}"
-    else:
-        status = "остановлен"
-    auth_status = "идёт авторизация Twitch" if auth_process and auth_process.returncode is None else "Twitch не авторизуется"
-    await update.effective_message.reply_text(f"AI Viewer: {status}. {auth_status}.")
+    await cmd_bots(update, ctx)
 
 
-async def _forward_auth_output(proc, chat_id, telegram_bot):
-    global auth_process
+async def _forward_auth_output(name, proc, chat_id, telegram_bot):
     try:
         while True:
             raw = await proc.stdout.readline()
@@ -282,37 +421,43 @@ async def _forward_auth_output(proc, chat_id, telegram_bot):
             if line:
                 await telegram_bot.send_message(chat_id, line[:3900])
         code = await proc.wait()
-        await telegram_bot.send_message(
-            chat_id,
-            "Авторизация Twitch завершилась успешно." if code == 0
-            else f"Авторизация Twitch завершилась с ошибкой (код {code}). Проверь логи Railway.")
+        if code == 0:
+            summary = token_status(name)
+            await telegram_bot.send_message(chat_id, f"Авторизация профиля {name} завершилась успешно.\n{summary}")
+        else:
+            await telegram_bot.send_message(
+                chat_id, f"Авторизация профиля {name} завершилась с ошибкой (код {code}). Проверь логи Railway.")
     except Exception as exc:
         log.error("Не удалось передать статус авторизации в Telegram: %s", type(exc).__name__)
     finally:
-        if auth_process is proc:
-            auth_process = None
+        if auth_processes.get(name) is proc:
+            auth_processes.pop(name, None)
 
 
 async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    global auth_process
-    if not await require_admin(update):
+    name = ctx.args[0].strip().lower() if ctx.args else "default"
+    if name not in bot_configs:
+        await update.effective_message.reply_text(f"Профиль {name} не найден. Создай его через /addbot.")
         return
     if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
-        await update.effective_message.reply_text("Сначала добавь TWITCH_CLIENT_ID в переменные Railway.")
+        await update.effective_message.reply_text("В Railway не задан TWITCH_CLIENT_ID.")
         return
-    if auth_process and auth_process.returncode is None:
-        await update.effective_message.reply_text("Авторизация уже идёт; проверь сообщения выше.")
+    active = auth_processes.get(name)
+    if active and active.returncode is None:
+        await update.effective_message.reply_text(f"Авторизация профиля {name} уже идёт.")
         return
     try:
         auth_process = await asyncio.create_subprocess_exec(
             sys.executable, "-u", str(BASE_DIR / "auth.py"),
-            cwd=str(BASE_DIR), env=viewer_env(),
+            cwd=str(BASE_DIR), env=viewer_env(name),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        auth_processes[name] = auth_process
         await update.effective_message.reply_text(
-            "Начинаю безопасное подключение Twitch. Следуй инструкции и коду, которые пришлю следующим сообщением.")
-        asyncio.create_task(_forward_auth_output(auth_process, update.effective_chat.id, ctx.bot))
+            f"Подключаю Twitch-профиль {name}. Следуй инструкции и коду, которые пришлю следующим сообщением.")
+        asyncio.create_task(_forward_auth_output(
+            name, auth_process, update.effective_chat.id, ctx.bot))
     except Exception as exc:
-        auth_process = None
+        auth_processes.pop(name, None)
         await update.effective_message.reply_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
 
 
