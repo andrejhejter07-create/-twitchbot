@@ -48,6 +48,7 @@ PROMPT_SOURCE = BASE_DIR / "prompts" / "system_prompt.txt"
 BLOCKLIST_SOURCE = BASE_DIR / "prompts" / "blocklist.txt"
 viewer_processes = {}
 auth_processes = {}
+prompt_editors = set()
 bot_configs = {}
 watcher_task = None
 app_token = {"value": None}
