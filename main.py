@@ -14,6 +14,24 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+class TelegramTokenFilter(logging.Filter):
+    def filter(self, record):
+        token = os.environ.get("TELEGRAM_TOKEN", "")
+        if token:
+            try:
+                message = record.getMessage()
+                if token in message:
+                    record.msg = message.replace(token, "[REDACTED]")
+                    record.args = ()
+            except Exception:
+                pass
+        return True
+
+
+for handler in logging.getLogger().handlers:
+    handler.addFilter(TelegramTokenFilter())
 log = logging.getLogger("controller")
 
 BASE_DIR = Path(__file__).resolve().parent
