@@ -149,12 +149,15 @@ async def watcher(app):
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "Управление Twitch AI Viewer:\n"
-        "/viewer_auth — подключить Twitch-аккаунт\n"
-        "/viewer_on и /viewer_off — запустить или остановить анализ чата\n"
-        "/viewer_status — статус бота\n"
-        "/getprompt и /setprompt — посмотреть или изменить промпт\n\n"
+        "/bots — список аккаунтов, каналов, токенов и статусов\n"
+        "/addbot имя login — добавить Twitch-аккаунт\n"
+        "/setchannel имя streamer — выбрать канал для аккаунта\n"
+        "/viewer_auth имя — авторизовать его Twitch\n"
+        "/viewer_on имя и /viewer_off имя — запуск и остановка профиля\n"
+        "/viewer_status имя — состояние профиля; без имени — все профили\n"
+        "/prompt или /notepad — посмотреть или изменить общий system prompt\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
-        "Команды управления и промпт общие и доступны всем пользователям.\n"
+        "Управление общее и доступно всем пользователям.\n"
         "Список команд доступен через меню слева от поля ввода.")
 
 
@@ -365,7 +368,7 @@ def profile_status(name):
     else:
         running = "остановлен"
     auth = auth_processes.get(name)
-    auth_text = "идёт авторизация" if auth and auth.returncode is None else "авторизация не запущена"
+    auth_text = "идёт новая авторизация" if auth and auth.returncode is None else "новая авторизация сейчас не выполняется"
     channels = ", ".join(cfg.get("channels", [])) or "канал не выбран"
     return f"{name}: Twitch {cfg.get('username') or 'не задан'}, каналы {channels}; AI Viewer {running}; {auth_text}.\n{token_status(name)}"
 
