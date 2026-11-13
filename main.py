@@ -53,6 +53,29 @@ watcher_task = None
 app_token = {"value": None}
 data = {"subs": {}, "live": {}}
 BOT_CONFIG_FILE = DATA_DIR / "bots.json"
+SETTINGS_FILE = DATA_DIR / "viewer_settings.json"
+EDITABLE_SETTING_KEYS = (
+    "USE_OWN_ACCOUNT", "DRY_RUN", "GEMINI_MODEL", "GEMINI_TIMEOUT_SECONDS",
+    "GEMINI_MAX_RETRIES", "GEMINI_MAX_OUTPUT_TOKENS", "GEMINI_TEMPERATURE",
+    "GEMINI_MAX_REQUESTS_PER_MINUTE", "GEMINI_MAX_REQUESTS_PER_DAY",
+    "GEMINI_DAILY_TOKEN_LIMIT", "CHECK_INTERVAL_MIN_SECONDS",
+    "CHECK_INTERVAL_MAX_SECONDS", "MIN_NEW_MESSAGES",
+    "MIN_SECONDS_BETWEEN_MESSAGES", "SEND_JITTER_SECONDS",
+    "MAX_MESSAGES_PER_MINUTE", "MAX_MESSAGES_PER_HOUR",
+    "MAX_CONSECUTIVE_BOT_MESSAGES", "LONG_PAUSE_AFTER_MESSAGES",
+    "LONG_PAUSE_SECONDS", "HIGH_ACTIVITY_MESSAGES_PER_MINUTE",
+    "CHATTINESS", "ALLOW_TOPIC_START", "ADDRESS_USERS",
+    "MENTION_COOLDOWN_SECONDS", "IDLE_TOPIC_AFTER_SECONDS",
+    "BOT_LANGUAGE", "BOT_PERSONALITY", "HUMOR_STYLE", "SARCASM_LEVEL",
+    "MAX_MESSAGE_LENGTH", "CONTEXT_MEMORY_MESSAGES",
+    "CONTEXT_PROMPT_MESSAGES", "CONTEXT_MAX_CHARS_PER_MESSAGE",
+    "SUMMARY_EVERY_DROPPED", "PERSIST_CHAT_HISTORY",
+    "VIEWER_NOTES", "VIEWER_NOTES_MAX_USERS", "PERSIST_VIEWER_NOTES",
+    "VIEWER_NOTES_RETENTION_DAYS", "HISTORY_RETENTION_HOURS",
+    "CONTROL_PREFIX", "IGNORED_USERS",
+)
+viewer_settings = {}
+
 
 
 def ensure_runtime_files():
@@ -70,6 +93,7 @@ def ensure_runtime_files():
             log.error("Не удалось прочитать файл подписок: %s", type(exc).__name__)
 
     load_bot_configs()
+    load_viewer_settings()
 
 
 def save():
@@ -209,6 +233,28 @@ def _bot_token_path(name):
     return DATA_DIR / ("tokens.json" if name == "default" else f"tokens_{name}.json")
 
 
+def load_viewer_settings():
+    if SETTINGS_FILE.exists():
+        try:
+            saved = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                viewer_settings.update({key: str(value) for key, value in saved.items()
+                                        if key in EDITABLE_SETTING_KEYS})
+        except (OSError, json.JSONDecodeError) as exc:
+            log.error("Не удалось прочитать настройки Viewer: %s", type(exc).__name__)
+    if not viewer_settings:
+        viewer_settings.update({key: os.environ[key] for key in EDITABLE_SETTING_KEYS
+                                if key in os.environ})
+        save_viewer_settings()
+
+
+def save_viewer_settings():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(viewer_settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, SETTINGS_FILE)
+
+
 def load_bot_configs():
     if BOT_CONFIG_FILE.exists():
         try:
@@ -244,6 +290,12 @@ def viewer_env(name):
     env["TWITCH_TOKEN_FILE"] = str(_bot_token_path(name))
     env["DB_FILE"] = str(DATA_DIR / ("bot.db" if name == "default" else f"bot_{name}.db"))
     env["LOG_FILE"] = str(DATA_DIR / ("bot.log" if name == "default" else f"bot_{name}.log"))
+    env.update(viewer_settings)
+    # Per-profile identity and channel remain authoritative over the generic settings file.
+    env["TWITCH_BOT_USERNAME"] = cfg.get("username", "")
+    env["TWITCH_CHANNEL"] = ",".join(cfg.get("channels", []))
+    env["TWITCH_TOKEN_FILE"] = str(_bot_token_path(name))
+    env["DB_FILE"] = str(DATA_DIR / ("bot.db" if name == "default" else f"bot_{name}.db"))
     return env
 
 
@@ -464,59 +516,136 @@ async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
 
 
-async def cmd_getprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+def render_notepad():
+    lines = [
+        "# Notepad: безопасные настройки Viewer.",
+        "# GEMINI_API_KEY, TWITCH_CLIENT_SECRET и TELEGRAM_TOKEN намеренно не включены.",
+        "# Измени значения после знака = и отправь файл обратно боту.",
+        "",
+        "# Параметры приложения",
+    ]
+    for key in EDITABLE_SETTING_KEYS:
+        value = viewer_settings.get(key, os.environ.get(key, ""))
+        lines.append(f"{key}={value}")
+    lines.extend(["", "# Twitch-профили: меняй логин и каналы после знака =."])
+    for name, cfg in bot_configs.items():
+        lines.append(f"PROFILE__{name}__USERNAME={cfg.get('username', '')}")
+        lines.append(f"PROFILE__{name}__CHANNELS={','.join(cfg.get('channels', []))}")
+    lines.extend(["", "### SYSTEM_PROMPT_BEGIN"])
     try:
-        prompt = PROMPT_FILE.read_text(encoding="utf-8")
+        lines.extend(PROMPT_FILE.read_text(encoding="utf-8").rstrip().splitlines())
     except OSError:
-        await update.effective_message.reply_text("Файл промпта пока не найден.")
-        return
-    for offset in range(0, len(prompt), 3800):
-        await update.effective_message.reply_text(prompt[offset:offset + 3800])
-
-
-async def cmd_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await cmd_getprompt(update, ctx)
-
-
-prompt_editors = set()
+        pass
+    lines.append("### SYSTEM_PROMPT_END")
+    return "\n".join(lines) + "\n"
 
 
 async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    prompt_editors.add(user_id)
-    try:
-        content = PROMPT_FILE.read_bytes()
-    except OSError:
-        content = b""
-    if content:
-        from io import BytesIO
-        from telegram import InputFile
-        document = InputFile(BytesIO(content), filename="system_prompt.txt")
-        await ctx.bot.send_document(
-            chat_id=update.effective_chat.id,
-            document=document,
-            caption="Это текущий system prompt. Отредактируй файл и отправь его сюда как .txt. "
-                    "Можно также отправить новый текст сообщением. Отмена: /cancel.")
-    else:
-        await update.effective_message.reply_text(
-            "Отправь сюда новый текст промпта или .txt файл. Отмена: /cancel.")
+    from io import BytesIO
+    from telegram import InputFile
+    prompt_editors.add(update.effective_user.id)
+    content = BytesIO(render_notepad().encode("utf-8"))
+    await ctx.bot.send_document(
+        chat_id=update.effective_chat.id,
+        document=InputFile(content, filename="Notepad.txt"),
+        caption="Это Notepad настроек: каналы Twitch, имя аккаунта, параметры Gemini и system prompt. "
+                "Скачай, отредактируй и отправь .txt обратно. Секретных ключей в файле нет. "
+                "Старую команду /getprompt замени на /notepad. Отмена: /cancel.")
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     prompt_editors.discard(update.effective_user.id)
-    await update.effective_message.reply_text("Редактирование промпта отменено.")
+    await update.effective_message.reply_text("Редактирование Notepad отменено.")
+
+
+async def _apply_notepad(text):
+    lines = text.splitlines()
+    try:
+        start = lines.index("### SYSTEM_PROMPT_BEGIN")
+        end = lines.index("### SYSTEM_PROMPT_END")
+    except ValueError:
+        raise ValueError("В файле Notepad не найдены границы system prompt.")
+    prompt = "\n".join(lines[start + 1:end]).strip()
+    if not prompt:
+        raise ValueError("System prompt не может быть пустым.")
+    if len(prompt.encode("utf-8")) > 64 * 1024:
+        raise ValueError("System prompt больше 64 КБ.")
+
+    new_settings = dict(viewer_settings)
+    new_profiles = json.loads(json.dumps(bot_configs))
+    changed_settings = 0
+    changed_profiles = set()
+    ignored = 0
+    for line in lines[:start]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if key in EDITABLE_SETTING_KEYS:
+            if new_settings.get(key) != value:
+                new_settings[key] = value
+                changed_settings += 1
+            continue
+        match = re.fullmatch(r"PROFILE__([a-z0-9_-]+)__(USERNAME|CHANNELS)", key)
+        if match:
+            name, field = match.group(1), match.group(2)
+            if name not in new_profiles:
+                ignored += 1
+                continue
+            if field == "USERNAME":
+                username = value.lstrip("@").lower()
+                if not re.fullmatch(r"[a-z0-9_]{1,25}", username):
+                    raise ValueError(f"Неверный Twitch-логин в профиле {name}.")
+                if new_profiles[name].get("username") != username:
+                    new_profiles[name]["username"] = username
+                    changed_profiles.add(name)
+            else:
+                channels = list(dict.fromkeys(parse_login(x) for x in value.split(",") if x.strip()))
+                if any(not re.fullmatch(r"[a-z0-9_]{1,25}", channel) for channel in channels):
+                    raise ValueError(f"Неверный Twitch-канал в профиле {name}.")
+                if new_profiles[name].get("channels", []) != channels:
+                    new_profiles[name]["channels"] = channels
+                    changed_profiles.add(name)
+            continue
+        # Secret or unknown variables are deliberately ignored.
+        ignored += 1
+
+    viewer_settings.clear()
+    viewer_settings.update(new_settings)
+    bot_configs.clear()
+    bot_configs.update(new_profiles)
+    save_viewer_settings()
+    save_bot_configs()
+    PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PROMPT_FILE.write_text(prompt + "\n", encoding="utf-8")
+
+    names, failures = await _restart_running_viewers()
+    summary = ["Notepad сохранён: настройки, профили и system prompt обновлены."]
+    if names:
+        summary.append("Запущенные профили перезапущены: " + ", ".join(names) + ".")
+    if changed_profiles:
+        summary.append("Для изменённых Twitch-логинов может потребоваться повторный /viewer_auth.")
+    if ignored:
+        summary.append(f"Неподдерживаемые или секретные строки проигнорированы: {ignored}.")
+    if failures:
+        summary.append("Ошибки перезапуска: " + "; ".join(failures))
+    return "\n".join(summary)
 
 
 async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
-    if user_id not in prompt_editors:
+    if update.effective_user.id not in prompt_editors:
         return
+    text = update.effective_message.text or ""
     try:
-        reply = await _save_prompt(update.effective_message.text or "")
+        if "### SYSTEM_PROMPT_BEGIN" in text and "### SYSTEM_PROMPT_END" in text:
+            reply = await _apply_notepad(text)
+        else:
+            reply = await _save_prompt(text)
     except ValueError as exc:
         await update.effective_message.reply_text(str(exc))
         return
-    prompt_editors.discard(user_id)
+    prompt_editors.discard(update.effective_user.id)
     await update.effective_message.reply_text(reply)
 
 
@@ -526,16 +655,19 @@ async def handle_prompt_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
         return
     document = update.effective_message.document
     if not document.file_name or not document.file_name.lower().endswith(".txt"):
-        await update.effective_message.reply_text("Нужен файл .txt. Редактирование ещё открыто.")
+        await update.effective_message.reply_text("Нужен файл .txt. Редактирование Notepad ещё открыто.")
         return
-    if document.file_size and document.file_size > 64 * 1024:
-        await update.effective_message.reply_text("Файл промпта больше 64 КБ.")
+    if document.file_size and document.file_size > 128 * 1024:
+        await update.effective_message.reply_text("Файл больше 128 КБ.")
         return
     try:
         telegram_file = await document.get_file()
         raw = await telegram_file.download_as_bytearray()
-        prompt = bytes(raw).decode("utf-8")
-        reply = await _save_prompt(prompt)
+        text = bytes(raw).decode("utf-8")
+        if "### SYSTEM_PROMPT_BEGIN" in text and "### SYSTEM_PROMPT_END" in text:
+            reply = await _apply_notepad(text)
+        else:
+            reply = await _save_prompt(text)
     except (UnicodeDecodeError, ValueError) as exc:
         await update.effective_message.reply_text(f"Не удалось сохранить: {exc}")
         return
@@ -570,21 +702,8 @@ async def _save_prompt(prompt):
     if failures:
         return "Промпт сохранён. Ошибки перезапуска: " + "; ".join(failures)
     if names:
-        return "Промпт сохранён; запущенные профили перезапущены с новым характером."
+        return "Промпт сохранён; запущенные профили перезапущены."
     return "Промпт сохранён. Новая версия применится при запуске профиля."
-
-
-async def cmd_setprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    text = update.effective_message.text or ""
-    prompt = text.partition(" ")[2]
-    if not prompt.strip():
-        await update.effective_message.reply_text("Формат: /setprompt новый текст промпта. Для редактирования файла используй /notepad.")
-        return
-    try:
-        reply = await _save_prompt(prompt)
-    except ValueError as exc:
-        reply = str(exc)
-    await update.effective_message.reply_text(reply)
 
 
 async def cmd_resetprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -615,9 +734,6 @@ COMMANDS = [
     BotCommand("viewer_on", "Запустить профиль AI Viewer"),
     BotCommand("viewer_off", "Остановить AI Viewer"),
     BotCommand("viewer_status", "Проверить состояние AI Viewer"),
-    BotCommand("prompt", "Показать текущий system prompt"),
-    BotCommand("getprompt", "Показать текущий system prompt"),
-    BotCommand("setprompt", "Заменить промпт текстом"),
     BotCommand("notepad", "Редактировать system_prompt.txt"),
     BotCommand("cancel", "Отменить редактирование"),
     BotCommand("resetprompt", "Восстановить исходный промпт"),
@@ -662,8 +778,7 @@ def main():
         ("addbot", cmd_addbot), ("setchannel", cmd_setchannel), ("bots", cmd_bots),
         ("viewer_auth", cmd_viewer_auth), ("viewer_on", cmd_viewer_on),
         ("viewer_off", cmd_viewer_off), ("viewer_status", cmd_viewer_status),
-        ("prompt", cmd_prompt), ("getprompt", cmd_getprompt),
-        ("setprompt", cmd_setprompt), ("notepad", cmd_notepad),
+        ("notepad", cmd_notepad),
         ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
         app.add_handler(CommandHandler(command, callback))
