@@ -563,7 +563,7 @@ async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if len(remaining) <= limit:
             chunks.append(remaining)
             break
-        split_at = remaining.rfind("\\n", 0, limit)
+        split_at = remaining.rfind("\n", 0, limit)
         if split_at < 1:
             split_at = limit
         else:
@@ -672,7 +672,7 @@ async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             prompt_buffers.pop(user_id, None)
             reply = await _apply_notepad(text)
         elif "### SYSTEM_PROMPT_BEGIN" in text or user_id in prompt_buffers:
-            prompt_buffers[user_id] = (prompt_buffers.get(user_id, "") + "\\n" + text).strip()
+            prompt_buffers[user_id] = (prompt_buffers.get(user_id, "") + "\n" + text).strip()
             if "### SYSTEM_PROMPT_END" not in prompt_buffers[user_id]:
                 await update.effective_message.reply_text(
                     "Часть принята. Отправь следующую часть; завершить сборку нужно строкой "
