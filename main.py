@@ -154,7 +154,7 @@ async def stop_bot(bot_id):
         await bot.close()
         task.cancel()
 
-  ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 
 async def cmd_addbot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
