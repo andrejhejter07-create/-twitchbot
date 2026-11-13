@@ -543,8 +543,19 @@ async def handle_prompt_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
     await update.effective_message.reply_text(reply)
 
 
+async def _restart_running_viewers():
+    names = [name for name, proc in viewer_processes.items() if proc.returncode is None]
+    failures = []
+    for name in names:
+        await stop_viewer(name)
+        try:
+            await launch_viewer(name)
+        except Exception as exc:
+            failures.append(f"{name}: {exc}")
+    return names, failures
+
+
 async def _save_prompt(prompt):
-    global viewer_process
     prompt = prompt.strip()
     if not prompt:
         raise ValueError("Промпт не может быть пустым.")
@@ -552,14 +563,12 @@ async def _save_prompt(prompt):
         raise ValueError("Файл промпта больше 64 КБ.")
     PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
     PROMPT_FILE.write_text(prompt + "\n", encoding="utf-8")
-    if viewer_process and viewer_process.returncode is None:
-        await stop_viewer()
-        try:
-            await launch_viewer()
-            return "Промпт сохранён. AI Viewer перезапущен с новым характером."
-        except Exception as exc:
-            return f"Промпт сохранён, но бот не запустился: {exc}"
-    return "Промпт сохранён. Новая версия применится при /viewer_on."
+    names, failures = await _restart_running_viewers()
+    if failures:
+        return "Промпт сохранён. Ошибки перезапуска: " + "; ".join(failures)
+    if names:
+        return "Промпт сохранён; запущенные профили перезапущены с новым характером."
+    return "Промпт сохранён. Новая версия применится при запуске профиля."
 
 
 async def cmd_setprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -581,14 +590,13 @@ async def cmd_resetprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not PROMPT_SOURCE.exists():
         await update.effective_message.reply_text("Исходный промпт не найден в проекте.")
         return
+    PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(PROMPT_SOURCE, PROMPT_FILE)
-    if viewer_process and viewer_process.returncode is None:
-        await stop_viewer()
-        try:
-            await launch_viewer()
-            reply = "Исходный промпт восстановлен; AI Viewer перезапущен."
-        except Exception as exc:
-            reply = f"Промпт восстановлен, но бот не запустился: {exc}"
+    names, failures = await _restart_running_viewers()
+    if failures:
+        reply = "Исходный промпт восстановлен. Ошибки перезапуска: " + "; ".join(failures)
+    elif names:
+        reply = "Исходный промпт восстановлен; запущенные профили перезапущены."
     else:
         reply = "Исходный промпт восстановлен."
     await update.effective_message.reply_text(reply)
@@ -597,8 +605,11 @@ async def cmd_resetprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 COMMANDS = [
     BotCommand("start", "Открыть управление ботом"),
     BotCommand("help", "Показать список команд"),
-    BotCommand("viewer_auth", "Подключить Twitch"),
-    BotCommand("viewer_on", "Запустить AI Viewer"),
+    BotCommand("addbot", "Добавить Twitch-аккаунт"),
+    BotCommand("setchannel", "Выбрать каналы стримеров"),
+    BotCommand("bots", "Показать Twitch-профили"),
+    BotCommand("viewer_auth", "Подключить Twitch-профиль"),
+    BotCommand("viewer_on", "Запустить профиль AI Viewer"),
     BotCommand("viewer_off", "Остановить AI Viewer"),
     BotCommand("viewer_status", "Проверить состояние AI Viewer"),
     BotCommand("prompt", "Показать текущий system prompt"),
@@ -621,18 +632,21 @@ async def post_init(app: Application):
 
 
 async def post_shutdown(app: Application):
-    global watcher_task, auth_process
+    global watcher_task
     if watcher_task:
         watcher_task.cancel()
         await asyncio.gather(watcher_task, return_exceptions=True)
-    await stop_viewer()
-    if auth_process and auth_process.returncode is None:
-        auth_process.terminate()
-        try:
-            await asyncio.wait_for(auth_process.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            auth_process.kill()
-            await auth_process.wait()
+    for name in list(viewer_processes):
+        await stop_viewer(name)
+    for name, proc in list(auth_processes.items()):
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        auth_processes.pop(name, None)
 
 
 def main():
@@ -642,6 +656,7 @@ def main():
     for command, callback in (
         ("start", cmd_start), ("help", cmd_help),
         ("watch", cmd_watch), ("unwatch", cmd_unwatch), ("list", cmd_list),
+        ("addbot", cmd_addbot), ("setchannel", cmd_setchannel), ("bots", cmd_bots),
         ("viewer_auth", cmd_viewer_auth), ("viewer_on", cmd_viewer_on),
         ("viewer_off", cmd_viewer_off), ("viewer_status", cmd_viewer_status),
         ("prompt", cmd_prompt), ("getprompt", cmd_getprompt),
