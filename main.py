@@ -574,6 +574,70 @@ async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(chunk)
 
 
+async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args or ctx.args[0].lower() != "confirm":
+        await update.effective_message.reply_text(
+            "Сброс удалит все Twitch-профили, сохранённые Twitch-токены, "
+            "историю/базы Viewer и изменённые настройки и промпт. "
+            "Уведомления /watch и их подписки останутся. "
+            "Чтобы подтвердить, отправь /clear confirm."
+        )
+        return
+
+    names = set(bot_configs) | set(viewer_processes) | set(auth_processes) | {"default"}
+    stopped = []
+    for name in list(viewer_processes):
+        if await stop_viewer(name):
+            stopped.append(name)
+    for name, proc in list(auth_processes.items()):
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        auth_processes.pop(name, None)
+
+    for name in names:
+        files = [
+            _bot_token_path(name),
+            DATA_DIR / ("bot.db" if name == "default" else f"bot_{name}.db"),
+            DATA_DIR / ("bot.log" if name == "default" else f"bot_{name}.log"),
+        ]
+        for path in files:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.error("Не удалось удалить файл Viewer (%s): %s", path.name, type(exc).__name__)
+
+    for path in (BOT_CONFIG_FILE, SETTINGS_FILE):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log.error("Не удалось сбросить файл настроек (%s): %s", path.name, type(exc).__name__)
+
+    bot_configs.clear()
+    load_bot_configs()
+    viewer_settings.clear()
+    load_viewer_settings()
+    prompt_buffers.clear()
+    prompt_editors.clear()
+
+    if PROMPT_SOURCE.exists():
+        PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PROMPT_SOURCE, PROMPT_FILE)
+    else:
+        PROMPT_FILE.unlink(missing_ok=True)
+
+    await update.effective_message.reply_text(
+        "Сброс завершён. Оставлен только профиль default с базовыми Railway-настройками; "
+        "Twitch-токены удалены. Укажи канал командой /setchannel default логин_стримера, "
+        "затем подключи Twitch: /viewer_auth default. "
+        "Уведомления /watch не затронуты."
+    )
+
+
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     prompt_editors.discard(user_id)
@@ -776,6 +840,7 @@ COMMANDS = [
     BotCommand("viewer_on", "Запустить профиль AI Viewer"),
     BotCommand("viewer_off", "Остановить AI Viewer"),
     BotCommand("viewer_status", "Проверить состояние AI Viewer"),
+    BotCommand("clear", "Сбросить профили и Twitch-токены"),
     BotCommand("notepad", "Открыть Notepad настроек"),
     BotCommand("cancel", "Отменить редактирование"),
     BotCommand("resetprompt", "Восстановить исходный промпт"),
@@ -820,6 +885,7 @@ def main():
         ("addbot", cmd_addbot), ("setchannel", cmd_setchannel), ("bots", cmd_bots),
         ("viewer_auth", cmd_viewer_auth), ("viewer_on", cmd_viewer_on),
         ("viewer_off", cmd_viewer_off), ("viewer_status", cmd_viewer_status),
+        ("clear", cmd_clear),
         ("notepad", cmd_notepad),
         ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
