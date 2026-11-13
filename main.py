@@ -179,7 +179,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/viewer_auth имя — авторизовать его Twitch\n"
         "/viewer_on имя и /viewer_off имя — запуск и остановка профиля\n"
         "/viewer_status имя — состояние профиля; без имени — все профили\n"
-        "/prompt или /notepad — посмотреть или изменить общий system prompt\n\n"
+        "/notepad — изменить system prompt, Twitch-логин, каналы и настройки Viewer\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
         "Управление общее и доступно всем пользователям.\n"
         "Список команд доступен через меню слева от поля ввода.")
@@ -529,8 +529,12 @@ def render_notepad():
         lines.append(f"{key}={value}")
     lines.extend(["", "# Twitch-профили: меняй логин и каналы после знака =."])
     for name, cfg in bot_configs.items():
-        lines.append(f"PROFILE__{name}__USERNAME={cfg.get('username', '')}")
-        lines.append(f"PROFILE__{name}__CHANNELS={','.join(cfg.get('channels', []))}")
+        if name == "default":
+            lines.append(f"TWITCH_BOT_USERNAME={cfg.get('username', '')}")
+            lines.append(f"TWITCH_CHANNEL={','.join(cfg.get('channels', []))}")
+        else:
+            lines.append(f"PROFILE__{name}__USERNAME={cfg.get('username', '')}")
+            lines.append(f"PROFILE__{name}__CHANNELS={','.join(cfg.get('channels', []))}")
     lines.extend(["", "### SYSTEM_PROMPT_BEGIN"])
     try:
         lines.extend(PROMPT_FILE.read_text(encoding="utf-8").rstrip().splitlines())
@@ -550,7 +554,7 @@ async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         document=InputFile(content, filename="Notepad.txt"),
         caption="Это Notepad настроек: каналы Twitch, имя аккаунта, параметры Gemini и system prompt. "
                 "Скачай, отредактируй и отправь .txt обратно. Секретных ключей в файле нет. "
-                "Старую команду /getprompt замени на /notepad. Отмена: /cancel.")
+                "После редактирования отправь файл обратно боту. Отмена: /cancel.")
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -587,9 +591,15 @@ async def _apply_notepad(text):
                 new_settings[key] = value
                 changed_settings += 1
             continue
-        match = re.fullmatch(r"PROFILE__([a-z0-9_-]+)__(USERNAME|CHANNELS)", key)
+        if key in {"TWITCH_BOT_USERNAME", "TWITCH_CHANNEL"}:
+            name = "default"
+            field = "USERNAME" if key == "TWITCH_BOT_USERNAME" else "CHANNELS"
+            match = True
+        else:
+            match = re.fullmatch(r"PROFILE__([a-z0-9_-]+)__(USERNAME|CHANNELS)", key)
         if match:
-            name, field = match.group(1), match.group(2)
+            if key not in {"TWITCH_BOT_USERNAME", "TWITCH_CHANNEL"}:
+                name, field = match.group(1), match.group(2)
             if name not in new_profiles:
                 ignored += 1
                 continue
@@ -734,7 +744,7 @@ COMMANDS = [
     BotCommand("viewer_on", "Запустить профиль AI Viewer"),
     BotCommand("viewer_off", "Остановить AI Viewer"),
     BotCommand("viewer_status", "Проверить состояние AI Viewer"),
-    BotCommand("notepad", "Редактировать system_prompt.txt"),
+    BotCommand("notepad", "Открыть Notepad настроек"),
     BotCommand("cancel", "Отменить редактирование"),
     BotCommand("resetprompt", "Восстановить исходный промпт"),
     BotCommand("watch", "Следить за стримером"),
