@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         log.error("Заполни .env (образец — .env.example) и запусти снова.")
         return 1
 
-    lock = SingleInstanceLock(cfg.data_dir / "bot.lock")
+    lock = SingleInstanceLock(cfg.data_dir / f"{cfg.token_file.stem}.lock")
     if not lock.acquire():
         log.error("Бот уже запущен в другом окне. Закрой его или дождись остановки.")
         return 1
