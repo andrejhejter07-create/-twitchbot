@@ -188,7 +188,32 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await cmd_start(update, ctx)
+    await update.effective_message.reply_text(
+        "📖 ИНСТРУКЦИЯ: как добавить и запустить Twitch-профиль\\n\\n"
+        "Сначала разберись в двух названиях:\\n"
+        "• Twitch-аккаунт — аккаунт, от имени которого бот пишет в чате.\\n"
+        "• Канал стримера — канал, куда этот аккаунт заходит.\\n\\n"
+        "ДОБАВИТЬ ЕЩЁ ОДИН АККАУНТ\\n"
+        "1. Посмотри текущие профили: /bots\\n"
+        "2. Создай новый профиль: /addbot second twitch_login\\n"
+        "   Вместо second придумай короткое имя профиля; вместо twitch_login укажи логин Twitch-аккаунта.\\n"
+        "3. Выбери канал стримера: /setchannel second streamer_login\\n"
+        "   Если оба аккаунта должны заходить к одному стримеру, укажи тот же streamer_login.\\n"
+        "4. Запроси авторизацию: /viewer_auth second\\n"
+        "5. Открой присланную ссылку Twitch, войди в нужный Twitch-аккаунт и подтверди доступ.\\n"
+        "   Код авторизации никому не пересылай.\\n"
+        "6. Запусти профиль: /viewer_on second\\n"
+        "7. Проверь результат: /viewer_status second или /bots\\n\\n"
+        "УПРАВЛЕНИЕ\\n"
+        "• Запустить основной профиль: /viewer_on default\\n"
+        "• Остановить профиль: /viewer_off second\\n"
+        "• Остановить все профили: /viewer_off all\\n"
+        "• Поменять канал: /setchannel имя_профиля streamer_login\\n"
+        "• Настроить промпт и параметры: /notepad\\n"
+        "• Подписаться на уведомление о начале стрима: /watch streamer_login\\n\\n"
+        "Если профиль уже есть в /bots, не добавляй его повторно — используй его имя.\\n"
+        "/clear сначала покажет, что будет удалено; /clear confirm сбрасывает Twitch-профили, токены и данные Viewer.\\n"
+        "Команды общие для пользователей этого бота.");
 
 
 async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -832,7 +857,7 @@ async def cmd_resetprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 COMMANDS = [
     BotCommand("start", "Открыть управление ботом"),
-    BotCommand("help", "Показать список команд"),
+    BotCommand("help", "Инструкция на русском: профили и запуск"),
     BotCommand("addbot", "Добавить Twitch-аккаунт"),
     BotCommand("setchannel", "Выбрать каналы стримеров"),
     BotCommand("bots", "Показать Twitch-профили"),
