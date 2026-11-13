@@ -1,0 +1,4 @@
+python-telegram-bot==21.6
+twitchio==2.10.0
+httpx==0.27.2
+google-generativeai==0.8.3
