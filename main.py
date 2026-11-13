@@ -49,6 +49,7 @@ BLOCKLIST_SOURCE = BASE_DIR / "prompts" / "blocklist.txt"
 viewer_processes = {}
 auth_processes = {}
 prompt_editors = set()
+prompt_buffers = {}
 bot_configs = {}
 watcher_task = None
 app_token = {"value": None}
@@ -546,20 +547,37 @@ def render_notepad():
 
 
 async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    from io import BytesIO
-    from telegram import InputFile
-    prompt_editors.add(update.effective_user.id)
-    content = BytesIO(render_notepad().encode("utf-8"))
-    await ctx.bot.send_document(
-        chat_id=update.effective_chat.id,
-        document=InputFile(content, filename="Notepad.txt"),
-        caption="Это Notepad настроек: каналы Twitch, имя аккаунта, параметры Gemini и system prompt. "
-                "Скачай, отредактируй и отправь .txt обратно. Секретных ключей в файле нет. "
-                "После редактирования отправь файл обратно боту. Отмена: /cancel.")
+    user_id = update.effective_user.id
+    prompt_editors.add(user_id)
+    prompt_buffers.pop(user_id, None)
+    content = render_notepad()
+    await update.effective_message.reply_text(
+        "Скопируй текст Notepad из следующих сообщений, отредактируй его и отправь обратно. "
+        "Если будет несколько частей, отправляй их по порядку. Я соберу их до строки "
+        "### SYSTEM_PROMPT_END. Секретных ключей в тексте нет. Отмена: /cancel."
+    )
+    chunks = []
+    remaining = content
+    while remaining:
+        limit = 3500
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\\n", 0, limit)
+        if split_at < 1:
+            split_at = limit
+        else:
+            split_at += 1
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:]
+    for chunk in chunks:
+        await update.effective_message.reply_text(chunk)
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    prompt_editors.discard(update.effective_user.id)
+    user_id = update.effective_user.id
+    prompt_editors.discard(user_id)
+    prompt_buffers.pop(user_id, None)
     await update.effective_message.reply_text("Редактирование Notepad отменено.")
 
 
@@ -645,18 +663,31 @@ async def _apply_notepad(text):
 
 
 async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id not in prompt_editors:
+    user_id = update.effective_user.id
+    if user_id not in prompt_editors:
         return
     text = update.effective_message.text or ""
     try:
         if "### SYSTEM_PROMPT_BEGIN" in text and "### SYSTEM_PROMPT_END" in text:
+            prompt_buffers.pop(user_id, None)
             reply = await _apply_notepad(text)
+        elif "### SYSTEM_PROMPT_BEGIN" in text or user_id in prompt_buffers:
+            prompt_buffers[user_id] = (prompt_buffers.get(user_id, "") + "\\n" + text).strip()
+            if "### SYSTEM_PROMPT_END" not in prompt_buffers[user_id]:
+                await update.effective_message.reply_text(
+                    "Часть принята. Отправь следующую часть; завершить сборку нужно строкой "
+                    "### SYSTEM_PROMPT_END."
+                )
+                return
+            assembled = prompt_buffers.pop(user_id)
+            reply = await _apply_notepad(assembled)
         else:
             reply = await _save_prompt(text)
     except ValueError as exc:
         await update.effective_message.reply_text(str(exc))
         return
-    prompt_editors.discard(update.effective_user.id)
+    prompt_editors.discard(user_id)
+    prompt_buffers.pop(user_id, None)
     await update.effective_message.reply_text(reply)
 
 
