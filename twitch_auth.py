@@ -175,7 +175,7 @@ class TwitchAuth:
                             "Проверь TWITCH_CLIENT_ID и что тип приложения — Public.")
         register_secret(body["device_code"])
         say("\n1) Открой в браузере: " + body.get("verification_uri", "https://www.twitch.tv/activate"))
-        say("2) ВАЖНО: войди в Twitch под АККАУНТОМ БОТА (не основным!)")
+        say("2) ВАЖНО: войди в Twitch под аккаунтом " + os.environ.get("TWITCH_BOT_USERNAME", "бота") + ".")
         say(f"3) Если код не подставился сам, введи: {body.get('user_code', '?')}")
         say("4) Нажми «Авторизовать». Жду подтверждения...\n")
         deadline = self._clock() + int(body.get("expires_in", 600))
