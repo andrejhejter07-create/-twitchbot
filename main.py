@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 from telegram import BotCommand, MenuButtonCommands, Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -86,11 +86,8 @@ def is_admin(update):
 
 
 async def require_admin(update):
-    if is_admin(update):
-        return True
-    if update.effective_message:
-        await update.effective_message.reply_text("Эта команда доступна только владельцу бота.")
-    return False
+    # This shared bot is intentionally open to every Telegram user.
+    return True
 
 
 async def get_app_token(client):
@@ -153,6 +150,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/viewer_status — статус бота\n"
         "/getprompt и /setprompt — посмотреть или изменить промпт\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
+        "Команды управления и промпт общие и доступны всем пользователям.\n"
         "Список команд доступен через меню слева от поля ввода.")
 
 
@@ -319,8 +317,6 @@ async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_getprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await require_admin(update):
-        return
     try:
         prompt = PROMPT_FILE.read_text(encoding="utf-8")
     except OSError:
@@ -330,25 +326,107 @@ async def cmd_getprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(prompt[offset:offset + 3800])
 
 
-async def cmd_setprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await require_admin(update):
+async def cmd_prompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await cmd_getprompt(update, ctx)
+
+
+prompt_editors = set()
+
+
+async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    prompt_editors.add(user_id)
+    try:
+        content = PROMPT_FILE.read_bytes()
+    except OSError:
+        content = b""
+    if content:
+        from io import BytesIO
+        from telegram import InputFile
+        document = InputFile(BytesIO(content), filename="system_prompt.txt")
+        await ctx.bot.send_document(
+            chat_id=update.effective_chat.id,
+            document=document,
+            caption="Это текущий system prompt. Отредактируй файл и отправь его сюда как .txt. "
+                    "Можно также отправить новый текст сообщением. Отмена: /cancel.")
+    else:
+        await update.effective_message.reply_text(
+            "Отправь сюда новый текст промпта или .txt файл. Отмена: /cancel.")
+
+
+async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    prompt_editors.discard(update.effective_user.id)
+    await update.effective_message.reply_text("Редактирование промпта отменено.")
+
+
+async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in prompt_editors:
         return
-    text = update.effective_message.text or ""
-    prompt = text.partition(" ")[2].strip()
+    try:
+        reply = await _save_prompt(update.effective_message.text or "")
+    except ValueError as exc:
+        await update.effective_message.reply_text(str(exc))
+        return
+    prompt_editors.discard(user_id)
+    await update.effective_message.reply_text(reply)
+
+
+async def handle_prompt_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if user_id not in prompt_editors:
+        return
+    document = update.effective_message.document
+    if not document.file_name or not document.file_name.lower().endswith(".txt"):
+        await update.effective_message.reply_text("Нужен файл .txt. Редактирование ещё открыто.")
+        return
+    if document.file_size and document.file_size > 64 * 1024:
+        await update.effective_message.reply_text("Файл промпта больше 64 КБ.")
+        return
+    try:
+        telegram_file = await document.get_file()
+        raw = await telegram_file.download_as_bytearray()
+        prompt = bytes(raw).decode("utf-8")
+        reply = await _save_prompt(prompt)
+    except (UnicodeDecodeError, ValueError) as exc:
+        await update.effective_message.reply_text(f"Не удалось сохранить: {exc}")
+        return
+    except Exception as exc:
+        await update.effective_message.reply_text(f"Не удалось прочитать файл: {type(exc).__name__}")
+        return
+    prompt_editors.discard(user_id)
+    await update.effective_message.reply_text(reply)
+
+
+async def _save_prompt(prompt):
+    global viewer_process
+    prompt = prompt.strip()
     if not prompt:
-        await update.effective_message.reply_text("Формат: /setprompt новый текст промпта")
-        return
+        raise ValueError("Промпт не может быть пустым.")
+    if len(prompt.encode("utf-8")) > 64 * 1024:
+        raise ValueError("Файл промпта больше 64 КБ.")
     PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
     PROMPT_FILE.write_text(prompt + "\n", encoding="utf-8")
     if viewer_process and viewer_process.returncode is None:
         await stop_viewer()
         try:
             await launch_viewer()
-            reply = "Промпт сохранён. Перезапустил AI Viewer с новыми настройками."
+            return "Промпт сохранён. AI Viewer перезапущен с новым характером."
         except Exception as exc:
-            reply = f"Промпт сохранён, но бот не запустился: {exc}"
-    else:
-        reply = "Промпт сохранён. Новая версия применится при /viewer_on."
+            return f"Промпт сохранён, но бот не запустился: {exc}"
+    return "Промпт сохранён. Новая версия применится при /viewer_on."
+
+
+async def cmd_setprompt(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    text = update.effective_message.text or ""
+    prompt = text.partition(" ")[2]
+    if not prompt.strip():
+        await update.effective_message.reply_text("Формат: /setprompt новый текст промпта. Для редактирования файла используй /notepad.")
+        return
+    try:
+        reply = await _save_prompt(prompt)
+    except ValueError as exc:
+        reply = str(exc)
     await update.effective_message.reply_text(reply)
 
 
@@ -378,8 +456,11 @@ COMMANDS = [
     BotCommand("viewer_on", "Запустить AI Viewer"),
     BotCommand("viewer_off", "Остановить AI Viewer"),
     BotCommand("viewer_status", "Проверить состояние AI Viewer"),
-    BotCommand("getprompt", "Показать текущий промпт"),
-    BotCommand("setprompt", "Изменить промпт"),
+    BotCommand("prompt", "Показать текущий system prompt"),
+    BotCommand("getprompt", "Показать текущий system prompt"),
+    BotCommand("setprompt", "Заменить промпт текстом"),
+    BotCommand("notepad", "Редактировать system_prompt.txt"),
+    BotCommand("cancel", "Отменить редактирование"),
     BotCommand("resetprompt", "Восстановить исходный промпт"),
     BotCommand("watch", "Следить за стримером"),
     BotCommand("unwatch", "Отключить уведомления"),
@@ -418,10 +499,13 @@ def main():
         ("watch", cmd_watch), ("unwatch", cmd_unwatch), ("list", cmd_list),
         ("viewer_auth", cmd_viewer_auth), ("viewer_on", cmd_viewer_on),
         ("viewer_off", cmd_viewer_off), ("viewer_status", cmd_viewer_status),
-        ("getprompt", cmd_getprompt), ("setprompt", cmd_setprompt),
-        ("resetprompt", cmd_resetprompt),
+        ("prompt", cmd_prompt), ("getprompt", cmd_getprompt),
+        ("setprompt", cmd_setprompt), ("notepad", cmd_notepad),
+        ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
         app.add_handler(CommandHandler(command, callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt_text))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_prompt_document))
     app.run_polling()
 
 
