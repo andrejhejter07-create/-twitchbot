@@ -549,17 +549,9 @@ async def cmd_setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 def profile_status(name):
     cfg = bot_configs[name]
     proc = viewer_processes.get(_runtime_key(name))
-    if proc and proc.returncode is None:
-        running = "запущен"
-    elif proc:
-        running = f"завершился с кодом {proc.returncode}"
-    else:
-        running = "остановлен"
-    auth = auth_processes.get(_runtime_key(name))
-    auth_text = "идёт новая авторизация" if auth and auth.returncode is None else "новая авторизация сейчас не выполняется"
-    channels = ", ".join(cfg.get("channels", [])) or "канал не выбран"
-    return f"#{cfg.get('id', '?')} {name}: Twitch {cfg.get('username') or 'не задан'}, каналы {channels}; AI Viewer {running}; {auth_text}.\n{token_status(name)}"
-
+    running = bool(proc and proc.returncode is None)
+    label = "Работает ✅" if running else "Не работает ❌"
+    return f"Профиль #{cfg.get('id', '?')} «{name}» — {label}"
 
 async def cmd_bots(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await authorize(update): return
