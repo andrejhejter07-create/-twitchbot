@@ -185,8 +185,13 @@ async def watcher(app):
                                 f"🔴 {login} начал стрим!\nhttps://twitch.tv/{login}")
                     data["live"][login] = is_live
                 save()
+        except httpx.HTTPStatusError as exc:
+            # Не логируем URL запроса: Twitch credentials передаются при получении app token.
+            detail = (exc.response.text or "")[:400].replace("\\n", " ")
+            log.error("Twitch API: HTTP %s при проверке эфиров; ответ: %s",
+                      exc.response.status_code, detail or "пустой ответ")
         except Exception as exc:
-            log.error("Ошибка проверки стримов: %s", type(exc).__name__)
+            log.exception("Ошибка цикла уведомлений о стримах (%s)", type(exc).__name__)
         await asyncio.sleep(30)
 
 
