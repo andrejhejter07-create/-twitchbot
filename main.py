@@ -710,6 +710,19 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_notepad_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update, admin=True): return
+    user_id = update.effective_user.id
+    prompt_editors.add(user_id)
+    prompt_buffers.pop(user_id, None)
+    content = render_notepad()
+    await update.effective_message.reply_text(
+        "Скопируй файл настроек ниже, внеси изменения и отправь его обратно. Отмена: /cancel."
+    )
+    for start in range(0, len(content), 3500):
+        await update.effective_message.reply_text(content[start:start + 3500])
+
+
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await authorize(update, admin=True): return
     profile_wizards.pop(update.effective_user.id, None)
