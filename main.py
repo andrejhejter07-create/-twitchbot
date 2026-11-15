@@ -209,31 +209,16 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await authorize(update): return
     await update.effective_message.reply_text(
-        "📖 ИНСТРУКЦИЯ: как добавить и запустить Twitch-профиль\n\n"
-        "Сначала разберись в двух названиях:\n"
-        "• Twitch-аккаунт — аккаунт, от имени которого бот пишет в чате.\n"
-        "• Канал стримера — канал, куда этот аккаунт заходит.\n\n"
-        "ДОБАВИТЬ ЕЩЁ ОДИН АККАУНТ\n"
-        "1. Посмотри текущие профили: /bots\n"
-        "2. Создай новый профиль: /addbot second twitch_login\n"
-        "   Вместо second придумай короткое имя профиля; вместо twitch_login укажи логин Twitch-аккаунта.\n"
-        "3. Выбери канал стримера: /setchannel second streamer_login\n"
-        "   Если оба аккаунта должны заходить к одному стримеру, укажи тот же streamer_login.\n"
-        "4. Запроси авторизацию: /viewer_auth second\n"
-        "5. Открой присланную ссылку Twitch, войди в нужный Twitch-аккаунт и подтверди доступ.\n"
-        "   Код авторизации никому не пересылай.\n"
-        "6. Запусти профиль: /viewer_on second\n"
-        "7. Проверь результат: /viewer_status second или /bots\n\n"
-        "УПРАВЛЕНИЕ\n"
-        "• Запустить основной профиль: /viewer_on default\n"
-        "• Остановить профиль: /viewer_off second\n"
-        "• Остановить все профили: /viewer_off all\n"
-        "• Поменять канал: /setchannel имя_профиля streamer_login\n"
-        "• Настроить промпт и параметры: /notepad\n"
-        "• Подписаться на уведомление о начале стрима: /watch streamer_login\n\n"
-        "Если профиль уже есть в /bots, не добавляй его повторно — используй его имя.\n"
-        "/clear сначала покажет, что будет удалено; /clear confirm сбрасывает Twitch-профили, токены и данные Viewer.\n"
-        "Команды общие для пользователей этого бота.");
+        "📖 ИНСТРУКЦИЯ\\n\\n"
+        "Профиль — это Twitch-аккаунт бота и канал стримера, где он пишет.\\n\\n"
+        "1. Создай профиль: /addbot. Бот спросит имя профиля, Twitch-логин аккаунта и канал стримера.\\n"
+        "2. Подключи Twitch: /connect и выбери профиль, либо /connect имя_профиля. Подтверди вход по инструкции бота.\\n"
+        "3. Запусти: /on и выбери профиль. Чтобы остановить, отправь /off и выбери профиль.\\n"
+        "4. Состояние и список профилей с ID: /status или /bots. Удалить профиль: /delete ID.\\n\\n"
+        "Настроить личность, юмор и system prompt: /notepad.\\n"
+        "Уведомления о стримах: /watch логин; /unwatch логин; список подписок: /list.\\n"
+        "Если возникла ошибка подключения, проверь статус командой /status."
+    )
 
 
 async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -989,7 +974,8 @@ COMMANDS = [
     BotCommand("users", "Список пользователей (владелец)"),
     BotCommand("ban", "Заблокировать пользователя"),
     BotCommand("unban", "Снять блокировку"),
-    BotCommand("notepad", "Открыть Notepad настроек"),
+    BotCommand("notepad", "Настроить личность, юмор и промпт"),
+    BotCommand("notepad_file", "Открыть полный блокнот настроек"),
     BotCommand("cancel", "Отменить редактирование"),
     BotCommand("resetprompt", "Восстановить исходный промпт"),
     BotCommand("watch", "Следить за стримером"),
@@ -1130,7 +1116,7 @@ def main():
         ("viewer_off", cmd_viewer_off), ("off", cmd_viewer_off),
         ("viewer_status", cmd_viewer_status), ("status", cmd_viewer_status),
         ("delete", cmd_delete), ("users", admin_users), ("ban", admin_ban), ("unban", admin_unban),
-        ("notepad", cmd_notepad),
+        ("notepad", cmd_notepad), ("notepad_file", cmd_notepad_file),
         ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
         app.add_handler(CommandHandler(command, callback))
