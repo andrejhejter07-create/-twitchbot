@@ -135,7 +135,7 @@ async def authorize(update, admin=False):
 
 
 async def require_admin(update):
-    return await authorize(update, admin=True)
+    return await authorize(update)
 
 
 async def get_app_token(client):
@@ -209,15 +209,22 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await authorize(update): return
     await update.effective_message.reply_text(
-        "📖 ИНСТРУКЦИЯ\\n\\n"
-        "Профиль — это Twitch-аккаунт бота и канал стримера, где он пишет.\\n\\n"
-        "1. Создай профиль: /addbot. Бот спросит имя профиля, Twitch-логин аккаунта и канал стримера.\\n"
-        "2. Подключи Twitch: /connect и выбери профиль, либо /connect имя_профиля. Подтверди вход по инструкции бота.\\n"
-        "3. Запусти: /on и выбери профиль. Чтобы остановить, отправь /off и выбери профиль.\\n"
-        "4. Состояние и список профилей с ID: /status или /bots. Удалить профиль: /delete ID.\\n\\n"
-        "Настроить личность, юмор и system prompt: /notepad.\\n"
-        "Уведомления о стримах: /watch логин; /unwatch логин; список подписок: /list.\\n"
-        "Если возникла ошибка подключения, проверь статус командой /status."
+        "📖 ИНСТРУКЦИЯ — Twitch AI Viewer\\n\\n"
+        "Быстрый запуск\\n"
+        "1. /addbot — ответь на три вопроса: имя профиля, Twitch-аккаунт бота, канал стримера.\\n"
+        "2. /connect — выбери профиль и подключи Twitch. Подтверди вход по ссылке, которую пришлёт бот.\\n"
+        "3. /on — выбери профиль, чтобы запустить. /off — выбери профиль, чтобы остановить.\\n\\n"
+        "Профили и настройки\\n"
+        "/bots — список профилей с ID и их состояние.\\n"
+        "/status — проверить состояние.\\n"
+        "/setchannel ИМЯ логин_стримера — сменить канал профиля.\\n"
+        "/delete ID — удалить выбранный профиль и его Twitch-токен.\\n"
+        "/notepad — настроить личность, юмор, system prompt и параметры.\\n"
+        "/notepad_file — открыть полный блокнот настроек.\\n\\n"
+        "Уведомления о стримах\\n"
+        "/watch логин — получать сообщение, когда стример начнёт эфир.\\n"
+        "/unwatch логин — отключить уведомления. /list — показать подписки.\\n\\n"
+        "Все обычные команды доступны пользователям бота. Команды владельца: /users, /ban ID, /unban ID."
     )
 
 
@@ -403,7 +410,7 @@ async def stop_viewer(name):
 
 
 async def cmd_addbot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if not ctx.args:
         profile_wizards[update.effective_user.id] = {"step": "name"}
         await update.effective_message.reply_text("Как назвать профиль? Введи короткое имя, например azazevootrik.")
@@ -431,7 +438,7 @@ async def cmd_addbot(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if len(ctx.args) < 2:
         await update.effective_message.reply_text("Формат: /setchannel имя_профиля streamer_login[,другой_канал]")
         return
@@ -475,7 +482,7 @@ def profile_status(name):
 
 
 async def cmd_bots(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if not bot_configs:
         await update.effective_message.reply_text("Профилей пока нет.")
         return
@@ -483,10 +490,13 @@ async def cmd_bots(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_viewer_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if not ctx.args:
         buttons = [[InlineKeyboardButton(f"#{c.get('id')} · {n}", callback_data=f"viewer:on|{n}")]
                    for n, c in bot_configs.items()]
+        if not buttons:
+            await update.effective_message.reply_text("Профилей пока нет. Сначала создай его командой /addbot.")
+            return
         await update.effective_message.reply_text("Какой профиль запустить?", reply_markup=InlineKeyboardMarkup(buttons))
         return
     name = ctx.args[0].strip().lower()
@@ -500,10 +510,13 @@ async def cmd_viewer_on(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_viewer_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if not ctx.args:
         buttons = [[InlineKeyboardButton(f"#{c.get('id')} · {n}", callback_data=f"viewer:off|{n}")]
                    for n, c in bot_configs.items()]
+        if not buttons:
+            await update.effective_message.reply_text("Профилей пока нет. Сначала создай его командой /addbot.")
+            return
         await update.effective_message.reply_text("Какой профиль остановить?", reply_markup=InlineKeyboardMarkup(buttons))
         return
     name = ctx.args[0].strip().lower()
@@ -518,7 +531,7 @@ async def cmd_viewer_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_viewer_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if ctx.args:
         name = ctx.args[0].strip().lower()
         if name not in bot_configs:
@@ -553,8 +566,16 @@ async def _forward_auth_output(name, proc, chat_id, telegram_bot):
 
 
 async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
-    name = ctx.args[0].strip().lower() if ctx.args else "default"
+    if not await authorize(update): return
+    if not ctx.args:
+        buttons = [[InlineKeyboardButton(f"#{c.get('id')} · {n}", callback_data=f"connect|{n}")]
+                   for n, c in bot_configs.items()]
+        if buttons:
+            await update.effective_message.reply_text("Какой Twitch-профиль подключить?", reply_markup=InlineKeyboardMarkup(buttons))
+        else:
+            await update.effective_message.reply_text("Профилей пока нет. Сначала создай его: /addbot.")
+        return
+    name = ctx.args[0].strip().lower()
     if name not in bot_configs:
         await update.effective_message.reply_text(f"Профиль {name} не найден. Создай его через /addbot.")
         return
@@ -609,7 +630,7 @@ def render_notepad():
 
 
 async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     buttons = [
         [InlineKeyboardButton("Личность", callback_data="prompt:personality"),
          InlineKeyboardButton("Юмор", callback_data="prompt:humor")],
@@ -711,7 +732,7 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_notepad_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     user_id = update.effective_user.id
     prompt_editors.add(user_id)
     prompt_buffers.pop(user_id, None)
@@ -724,7 +745,7 @@ async def cmd_notepad_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     profile_wizards.pop(update.effective_user.id, None)
     user_id = update.effective_user.id
     prompt_editors.discard(user_id)
@@ -817,7 +838,7 @@ async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.effective_message.text or ""
     if user_id in profile_wizards:
-        if not await authorize(update, admin=True): return
+        if not await authorize(update): return
         wizard = profile_wizards[user_id]
         if wizard["step"] == "name":
             name = text.strip().lower()
@@ -849,7 +870,7 @@ async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"Подключение: /connect {name}, затем /on.")
         return
     if user_id in prompt_section_pending:
-        if not await authorize(update, admin=True): return
+        if not await authorize(update): return
         section = prompt_section_pending.pop(user_id)
         value = text.strip()
         if section == "personality":
@@ -1000,7 +1021,7 @@ COMMANDS = [
 async def prompt_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     section = query.data.split(":", 1)[1]
     uid = update.effective_user.id
     if section == "personality":
@@ -1023,10 +1044,39 @@ async def prompt_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await query.message.reply_text(reply)
 
 
+async def connect_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await authorize(update): return
+    name = query.data.split("|", 1)[1]
+    if name not in bot_configs:
+        await query.edit_message_text("Профиль не найден. Посмотри список командой /bots.")
+        return
+    if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
+        await query.edit_message_text("В Railway не задан TWITCH_CLIENT_ID.")
+        return
+    active = auth_processes.get(name)
+    if active and active.returncode is None:
+        await query.edit_message_text(f"Авторизация профиля {name} уже идёт.")
+        return
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-u", str(BASE_DIR / "auth.py"),
+            cwd=str(BASE_DIR), env=viewer_env(name),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        auth_processes[name] = proc
+        await query.edit_message_text(
+            f"Подключаю Twitch-профиль {name}. Следуй инструкции и коду, которые пришлю следующим сообщением.")
+        asyncio.create_task(_forward_auth_output(name, proc, update.effective_chat.id, ctx.bot))
+    except Exception as exc:
+        auth_processes.pop(name, None)
+        await query.edit_message_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
+
+
 async def viewer_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     action, name = query.data.split(":", 1)[1].split("|", 1)
     try:
         if action == "on":
@@ -1041,7 +1091,7 @@ async def viewer_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_delete(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not await authorize(update, admin=True): return
+    if not await authorize(update): return
     if not ctx.args or not ctx.args[0].isdigit():
         await update.effective_message.reply_text("Укажи ID профиля: /delete 5. Список: /bots")
         return
@@ -1134,6 +1184,7 @@ def main():
     ):
         app.add_handler(CommandHandler(command, callback))
     app.add_handler(CallbackQueryHandler(prompt_callback, pattern=r"^prompt:"))
+    app.add_handler(CallbackQueryHandler(connect_callback, pattern=r"^connect\|"))
     app.add_handler(CallbackQueryHandler(viewer_callback, pattern=r"^viewer:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt_text))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_prompt_document))
