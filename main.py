@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import httpx
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update
+from telegram import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, MenuButtonDefault, Update)
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -119,7 +119,12 @@ def is_admin(update):
 
 async def authorize(update, admin=False):
     user = update.effective_user
-    if not user:
+    chat = update.effective_chat
+    if not user or not ADMIN_ID:
+        return False
+    if user.id != ADMIN_ID or not chat or chat.type != "private" or chat.id != ADMIN_ID:
+        if chat and chat.type == "private" and update.effective_message:
+            await update.effective_message.reply_text("Этот бот доступен только владельцу в личном чате.")
         return False
     data.setdefault("users", {})[str(user.id)] = {
         "id": user.id, "username": user.username or "", "name": user.full_name or ""
@@ -128,14 +133,11 @@ async def authorize(update, admin=False):
     if int(user.id) in data.setdefault("banned_users", []):
         await update.effective_message.reply_text("Доступ к боту отключён владельцем.")
         return False
-    if admin and not is_admin(update):
-        await update.effective_message.reply_text("Эта команда доступна только владельцу бота.")
-        return False
     return True
 
 
 async def require_admin(update):
-    return await authorize(update)
+    return await authorize(update, admin=True)
 
 
 async def get_app_token(client):
@@ -207,7 +209,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/viewer_status имя — состояние профиля; без имени — все профили\n"
         "/notepad — изменить system prompt, Twitch-логин, каналы и настройки Viewer\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
-        "Управление общее и доступно всем пользователям.\n"
+        "Управление доступно только владельцу в личном чате.\n"
         "Список команд доступен через меню слева от поля ввода.")
 
 
@@ -229,7 +231,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Уведомления о стримах\n"
         "/watch логин — получать сообщение, когда стример начнёт эфир.\n"
         "/unwatch логин — отключить уведомления. /list — показать подписки.\n\n"
-        "Все обычные команды доступны пользователям бота. Команды владельца: /users, /ban ID, /unban ID."
+        "Все команды и профили доступны только владельцу в личном чате."
     )
 
 
@@ -1148,8 +1150,19 @@ async def admin_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app: Application):
     global watcher_task
-    await app.bot.set_my_commands(COMMANDS)
-    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    if not ADMIN_ID:
+        raise RuntimeError("Не задан ADMIN_ID: укажите Telegram ID владельца в переменных Railway.")
+    # Keep old subscriptions but route every alert to the owner's private chat.
+    for login, subscribers in data.setdefault("subs", {}).items():
+        if subscribers:
+            data["subs"][login] = [ADMIN_ID]
+    save()
+    default_scope = BotCommandScopeDefault()
+    owner_scope = BotCommandScopeChat(chat_id=ADMIN_ID)
+    await app.bot.delete_my_commands(scope=default_scope)
+    await app.bot.set_my_commands(COMMANDS, scope=owner_scope)
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+    await app.bot.set_chat_menu_button(chat_id=ADMIN_ID, menu_button=MenuButtonCommands())
     watcher_task = asyncio.create_task(watcher(app), name="stream-notifications")
 
 
