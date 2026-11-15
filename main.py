@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 import httpx
-from telegram import (BotCommand, BotCommandScopeChat, BotCommandScopeDefault, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, MenuButtonDefault, Update)
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update)
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -36,7 +36,10 @@ log = logging.getLogger("controller")
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
-DATA_FILE = Path(os.environ.get("NOTIFICATION_DATA_FILE", str(DATA_DIR / "notifications.json")))
+DATA_ROOT = DATA_DIR
+DATA_FILE = Path(os.environ.get("NOTIFICATION_DATA_FILE", str(DATA_ROOT / "notifications.json")))
+CURRENT_USER_ID = None
+user_scope_lock = asyncio.Lock()
 PROMPT_FILE = Path(os.environ.get("SYSTEM_PROMPT_FILE", str(DATA_DIR / "system_prompt.txt")))
 BLOCKLIST_FILE = Path(os.environ.get("BLOCKLIST_FILE", str(DATA_DIR / "blocklist.txt")))
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
@@ -118,13 +121,12 @@ def is_admin(update):
 
 
 async def authorize(update, admin=False):
-    user = update.effective_user
-    chat = update.effective_chat
-    if not user or not ADMIN_ID:
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat or chat.type != "private" or chat.id != user.id:
         return False
-    if user.id != ADMIN_ID or not chat or chat.type != "private" or chat.id != ADMIN_ID:
-        if chat and chat.type == "private" and update.effective_message:
-            await update.effective_message.reply_text("Этот бот доступен только владельцу в личном чате.")
+    if admin and not is_admin(update):
+        if update.effective_message:
+            await update.effective_message.reply_text("Эта команда доступна только владельцу бота.")
         return False
     data.setdefault("users", {})[str(user.id)] = {
         "id": user.id, "username": user.username or "", "name": user.full_name or ""
@@ -138,6 +140,76 @@ async def authorize(update, admin=False):
 
 async def require_admin(update):
     return await authorize(update, admin=True)
+
+
+def _runtime_key(name):
+    return f"{CURRENT_USER_ID or 'system'}:{name}"
+
+
+def _current_process_names(processes):
+    prefix = f"{CURRENT_USER_ID}:"
+    return [key[len(prefix):] for key in processes if CURRENT_USER_ID is not None and key.startswith(prefix)]
+
+
+def _current_process_items(processes):
+    prefix = f"{CURRENT_USER_ID}:"
+    return [(key[len(prefix):], proc) for key, proc in processes.items()
+            if CURRENT_USER_ID is not None and key.startswith(prefix)]
+
+
+def _user_data_dir(user_id):
+    return DATA_ROOT / "users" / str(user_id)
+
+
+def _copy_legacy_owner_data(user_id, target_dir):
+    if user_id != ADMIN_ID:
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    names = ["bots.json", "viewer_settings.json", "system_prompt.txt", "blocklist.txt",
+             "tokens.json", "bot.db", "bot.log"]
+    try:
+        names.extend(p.name for p in DATA_ROOT.glob("tokens_*.json"))
+        names.extend(p.name for p in DATA_ROOT.glob("bot_*.db"))
+        names.extend(p.name for p in DATA_ROOT.glob("bot_*.log"))
+    except OSError:
+        pass
+    for name in set(names):
+        source, target = DATA_ROOT / name, target_dir / name
+        if source.is_file() and not target.exists():
+            try:
+                shutil.copy2(source, target)
+            except OSError as exc:
+                log.error("Не удалось перенести настройки профиля (%s): %s", name, type(exc).__name__)
+
+
+async def _run_in_user_scope(update, ctx, callback):
+    global CURRENT_USER_ID, DATA_DIR, PROMPT_FILE, BLOCKLIST_FILE, BOT_CONFIG_FILE, SETTINGS_FILE, bot_configs, viewer_settings
+    user, chat = update.effective_user, update.effective_chat
+    if not user or not chat or chat.type != "private" or chat.id != user.id:
+        return
+    async with user_scope_lock:
+        prior = (CURRENT_USER_ID, DATA_DIR, PROMPT_FILE, BLOCKLIST_FILE, BOT_CONFIG_FILE,
+                 SETTINGS_FILE, bot_configs, viewer_settings)
+        try:
+            CURRENT_USER_ID = user.id
+            DATA_DIR = _user_data_dir(user.id)
+            _copy_legacy_owner_data(user.id, DATA_DIR)
+            PROMPT_FILE = DATA_DIR / "system_prompt.txt"
+            BLOCKLIST_FILE = DATA_DIR / "blocklist.txt"
+            BOT_CONFIG_FILE = DATA_DIR / "bots.json"
+            SETTINGS_FILE = DATA_DIR / "viewer_settings.json"
+            bot_configs, viewer_settings = {}, {}
+            ensure_runtime_files()
+            return await callback(update, ctx)
+        finally:
+            (CURRENT_USER_ID, DATA_DIR, PROMPT_FILE, BLOCKLIST_FILE, BOT_CONFIG_FILE,
+             SETTINGS_FILE, bot_configs, viewer_settings) = prior
+
+
+def scoped_handler(callback):
+    async def run(update, ctx):
+        return await _run_in_user_scope(update, ctx, callback)
+    return run
 
 
 async def get_app_token(client):
@@ -209,7 +281,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/viewer_status имя — состояние профиля; без имени — все профили\n"
         "/notepad — изменить system prompt, Twitch-логин, каналы и настройки Viewer\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
-        "Управление доступно только владельцу в личном чате.\n"
+        "Управление доступно в личном чате; профили и настройки у каждого свои.\n"
         "Список команд доступен через меню слева от поля ввода.")
 
 
@@ -231,7 +303,7 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Уведомления о стримах\n"
         "/watch логин — получать сообщение, когда стример начнёт эфир.\n"
         "/unwatch логин — отключить уведомления. /list — показать подписки.\n\n"
-        "Все команды и профили доступны только владельцу в личном чате."
+        "Каждый пользователь управляет своими профилями в личном чате с ботом."
     )
 
 
@@ -278,8 +350,9 @@ def _valid_bot_name(value):
     return bool(re.fullmatch(r"[a-z0-9_-]{1,24}", value))
 
 
-def _bot_token_path(name):
-    return DATA_DIR / ("tokens.json" if name == "default" else f"tokens_{name}.json")
+def _bot_token_path(name, data_dir=None):
+    root = Path(data_dir) if data_dir is not None else DATA_DIR
+    return root / ("tokens.json" if name == "default" else f"tokens_{name}.json")
 
 
 def load_viewer_settings():
@@ -355,8 +428,8 @@ def viewer_env(name):
     return env
 
 
-def token_status(name):
-    path = _bot_token_path(name)
+def token_status(name, data_dir=None):
+    path = _bot_token_path(name, data_dir=data_dir)
     if not path.exists():
         return "Twitch: токен ещё не сохранён; выполни /viewer_auth " + name
     try:
@@ -386,7 +459,7 @@ def viewer_missing_settings(name):
 async def launch_viewer(name="default"):
     if name not in bot_configs:
         raise RuntimeError(f"Профиль {name} не найден. Сначала выполни /addbot {name} twitch_login.")
-    current = viewer_processes.get(name)
+    current = viewer_processes.get(_runtime_key(name))
     if current and current.returncode is None:
         return False
     missing = viewer_missing_settings(name)
@@ -397,14 +470,14 @@ async def launch_viewer(name="default"):
     proc = await asyncio.create_subprocess_exec(
         sys.executable, "-u", str(BASE_DIR / "bot.py"),
         cwd=str(BASE_DIR), env=viewer_env(name))
-    viewer_processes[name] = proc
+    viewer_processes[_runtime_key(name)] = proc
     return True
 
 
 async def stop_viewer(name):
-    proc = viewer_processes.get(name)
+    proc = viewer_processes.get(_runtime_key(name))
     if not proc or proc.returncode is not None:
-        viewer_processes.pop(name, None)
+        viewer_processes.pop(_runtime_key(name), None)
         return False
     proc.terminate()
     try:
@@ -412,7 +485,7 @@ async def stop_viewer(name):
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-    viewer_processes.pop(name, None)
+    viewer_processes.pop(_runtime_key(name), None)
     return True
 
 
@@ -460,7 +533,7 @@ async def cmd_setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     bot_configs[name]["channels"] = channels
     save_bot_configs()
-    running = viewer_processes.get(name)
+    running = viewer_processes.get(_runtime_key(name))
     if running and running.returncode is None:
         await stop_viewer(name)
         try:
@@ -475,14 +548,14 @@ async def cmd_setchannel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def profile_status(name):
     cfg = bot_configs[name]
-    proc = viewer_processes.get(name)
+    proc = viewer_processes.get(_runtime_key(name))
     if proc and proc.returncode is None:
         running = "запущен"
     elif proc:
         running = f"завершился с кодом {proc.returncode}"
     else:
         running = "остановлен"
-    auth = auth_processes.get(name)
+    auth = auth_processes.get(_runtime_key(name))
     auth_text = "идёт новая авторизация" if auth and auth.returncode is None else "новая авторизация сейчас не выполняется"
     channels = ", ".join(cfg.get("channels", [])) or "канал не выбран"
     return f"#{cfg.get('id', '?')} {name}: Twitch {cfg.get('username') or 'не задан'}, каналы {channels}; AI Viewer {running}; {auth_text}.\n{token_status(name)}"
@@ -528,7 +601,7 @@ async def cmd_viewer_off(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     name = ctx.args[0].strip().lower()
     if name == "all":
-        names = list(viewer_processes)
+        names = _current_process_names(viewer_processes)
         stopped = [n for n in names if await stop_viewer(n)]
         reply = "Остановлены: " + (", ".join(stopped) or "ни один профиль не работал.")
     else:
@@ -549,7 +622,7 @@ async def cmd_viewer_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await cmd_bots(update, ctx)
 
 
-async def _forward_auth_output(name, proc, chat_id, telegram_bot):
+async def _forward_auth_output(name, proc, chat_id, telegram_bot, process_key, data_dir):
     try:
         while True:
             raw = await proc.stdout.readline()
@@ -560,7 +633,7 @@ async def _forward_auth_output(name, proc, chat_id, telegram_bot):
                 await telegram_bot.send_message(chat_id, line[:3900])
         code = await proc.wait()
         if code == 0:
-            summary = token_status(name)
+            summary = token_status(name, data_dir=data_dir)
             await telegram_bot.send_message(chat_id, f"Авторизация профиля {name} завершилась успешно.\n{summary}")
         else:
             await telegram_bot.send_message(
@@ -568,8 +641,8 @@ async def _forward_auth_output(name, proc, chat_id, telegram_bot):
     except Exception as exc:
         log.error("Не удалось передать статус авторизации в Telegram: %s", type(exc).__name__)
     finally:
-        if auth_processes.get(name) is proc:
-            auth_processes.pop(name, None)
+        if auth_processes.get(process_key) is proc:
+            auth_processes.pop(process_key, None)
 
 
 async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -589,7 +662,7 @@ async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
         await update.effective_message.reply_text("В Railway не задан TWITCH_CLIENT_ID.")
         return
-    active = auth_processes.get(name)
+    active = auth_processes.get(_runtime_key(name))
     if active and active.returncode is None:
         await update.effective_message.reply_text(f"Авторизация профиля {name} уже идёт.")
         return
@@ -598,13 +671,13 @@ async def cmd_viewer_auth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             sys.executable, "-u", str(BASE_DIR / "auth.py"),
             cwd=str(BASE_DIR), env=viewer_env(name),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        auth_processes[name] = auth_process
+        auth_processes[_runtime_key(name)] = auth_process
         await update.effective_message.reply_text(
             f"Подключаю Twitch-профиль {name}. Следуй инструкции и коду, которые пришлю следующим сообщением.")
         asyncio.create_task(_forward_auth_output(
-            name, auth_process, update.effective_chat.id, ctx.bot))
+            name, auth_process, update.effective_chat.id, ctx.bot, _runtime_key(name), DATA_DIR))
     except Exception as exc:
-        auth_processes.pop(name, None)
+        auth_processes.pop(_runtime_key(name), None)
         await update.effective_message.reply_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
 
 
@@ -684,12 +757,12 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    names = set(bot_configs) | set(viewer_processes) | set(auth_processes) | {"default"}
+    names = set(bot_configs) | set(_current_process_names(viewer_processes)) | {"default"}
     stopped = []
-    for name in list(viewer_processes):
+    for name in _current_process_names(viewer_processes):
         if await stop_viewer(name):
             stopped.append(name)
-    for name, proc in list(auth_processes.items()):
+    for name, proc in _current_process_items(auth_processes):
         if proc.returncode is None:
             proc.terminate()
             try:
@@ -697,7 +770,7 @@ async def cmd_clear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.wait()
-        auth_processes.pop(name, None)
+        auth_processes.pop(_runtime_key(name), None)
 
     for name in names:
         files = [
@@ -956,7 +1029,7 @@ async def handle_prompt_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE)
 
 
 async def _restart_running_viewers():
-    names = [name for name, proc in viewer_processes.items() if proc.returncode is None]
+    names = [name for name, proc in _current_process_items(viewer_processes) if proc.returncode is None]
     failures = []
     for name in names:
         await stop_viewer(name)
@@ -1025,6 +1098,9 @@ COMMANDS = [
 ]
 
 
+USER_COMMANDS = [c for c in COMMANDS if c.command not in {"users", "ban", "unban"}]
+
+
 async def prompt_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1062,7 +1138,7 @@ async def connect_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not os.environ.get("TWITCH_CLIENT_ID", "").strip():
         await query.edit_message_text("В Railway не задан TWITCH_CLIENT_ID.")
         return
-    active = auth_processes.get(name)
+    active = auth_processes.get(_runtime_key(name))
     if active and active.returncode is None:
         await query.edit_message_text(f"Авторизация профиля {name} уже идёт.")
         return
@@ -1071,12 +1147,12 @@ async def connect_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             sys.executable, "-u", str(BASE_DIR / "auth.py"),
             cwd=str(BASE_DIR), env=viewer_env(name),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        auth_processes[name] = proc
+        auth_processes[_runtime_key(name)] = proc
         await query.edit_message_text(
             f"Подключаю Twitch-профиль {name}. Следуй инструкции и коду, которые пришлю следующим сообщением.")
         asyncio.create_task(_forward_auth_output(name, proc, update.effective_chat.id, ctx.bot))
     except Exception as exc:
-        auth_processes.pop(name, None)
+        auth_processes.pop(_runtime_key(name), None)
         await query.edit_message_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
 
 
@@ -1150,19 +1226,11 @@ async def admin_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def post_init(app: Application):
     global watcher_task
-    if not ADMIN_ID:
-        raise RuntimeError("Не задан ADMIN_ID: укажите Telegram ID владельца в переменных Railway.")
-    # Keep old subscriptions but route every alert to the owner's private chat.
-    for login, subscribers in data.setdefault("subs", {}).items():
-        if subscribers:
-            data["subs"][login] = [ADMIN_ID]
-    save()
-    default_scope = BotCommandScopeDefault()
-    owner_scope = BotCommandScopeChat(chat_id=ADMIN_ID)
-    await app.bot.delete_my_commands(scope=default_scope)
-    await app.bot.set_my_commands(COMMANDS, scope=owner_scope)
-    await app.bot.set_chat_menu_button(menu_button=MenuButtonDefault())
-    await app.bot.set_chat_menu_button(chat_id=ADMIN_ID, menu_button=MenuButtonCommands())
+    await app.bot.delete_my_commands()
+    await app.bot.set_my_commands(USER_COMMANDS, scope=BotCommandScopeAllPrivateChats())
+    if ADMIN_ID:
+        await app.bot.set_my_commands(COMMANDS, scope=BotCommandScopeChat(chat_id=ADMIN_ID))
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     watcher_task = asyncio.create_task(watcher(app), name="stream-notifications")
 
 
@@ -1171,8 +1239,15 @@ async def post_shutdown(app: Application):
     if watcher_task:
         watcher_task.cancel()
         await asyncio.gather(watcher_task, return_exceptions=True)
-    for name in list(viewer_processes):
-        await stop_viewer(name)
+    for key, proc in list(viewer_processes.items()):
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        viewer_processes.pop(key, None)
     for name, proc in list(auth_processes.items()):
         if proc.returncode is None:
             proc.terminate()
@@ -1200,12 +1275,12 @@ def main():
         ("notepad", cmd_notepad), ("notepad_file", cmd_notepad_file),
         ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
-        app.add_handler(CommandHandler(command, callback))
-    app.add_handler(CallbackQueryHandler(prompt_callback, pattern=r"^prompt:"))
-    app.add_handler(CallbackQueryHandler(connect_callback, pattern=r"^connect\|"))
-    app.add_handler(CallbackQueryHandler(viewer_callback, pattern=r"^viewer:"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt_text))
-    app.add_handler(MessageHandler(filters.Document.ALL, handle_prompt_document))
+        app.add_handler(CommandHandler(command, scoped_handler(callback)))
+    app.add_handler(CallbackQueryHandler(scoped_handler(prompt_callback), pattern=r"^prompt:"))
+    app.add_handler(CallbackQueryHandler(scoped_handler(connect_callback), pattern=r"^connect\|"))
+    app.add_handler(CallbackQueryHandler(scoped_handler(viewer_callback), pattern=r"^viewer:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, scoped_handler(handle_prompt_text)))
+    app.add_handler(MessageHandler(filters.Document.ALL, scoped_handler(handle_prompt_document)))
     app.run_polling()
 
 
