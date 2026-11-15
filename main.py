@@ -55,6 +55,7 @@ watcher_task = None
 app_token = {"value": None}
 data = {"subs": {}, "live": {}, "users": {}, "banned_users": []}
 profile_wizards = {}
+prompt_section_pending = {}
 BOT_CONFIG_FILE = DATA_DIR / "bots.json"
 SETTINGS_FILE = DATA_DIR / "viewer_settings.json"
 EDITABLE_SETTING_KEYS = (
@@ -624,6 +625,15 @@ def render_notepad():
 
 async def cmd_notepad(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await authorize(update, admin=True): return
+    buttons = [
+        [InlineKeyboardButton("Личность", callback_data="prompt:personality"),
+         InlineKeyboardButton("Юмор", callback_data="prompt:humor")],
+        [InlineKeyboardButton("System prompt", callback_data="prompt:system"),
+         InlineKeyboardButton("Стиль ответа", callback_data="prompt:style")],
+        [InlineKeyboardButton("Профиль и Twitch", callback_data="prompt:profiles")],
+    ]
+    await update.effective_message.reply_text("Выбери раздел настроек:", reply_markup=InlineKeyboardMarkup(buttons))
+    return
     user_id = update.effective_user.id
     prompt_editors.add(user_id)
     prompt_buffers.pop(user_id, None)
@@ -840,6 +850,30 @@ async def handle_prompt_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"Готово: профиль #{profile_id} «{name}» настроен. Аккаунт: {username}; стример: {channel}. "
             f"Подключение: /connect {name}, затем /on.")
         return
+    if user_id in prompt_section_pending:
+        if not await authorize(update, admin=True): return
+        section = prompt_section_pending.pop(user_id)
+        value = text.strip()
+        if section == "personality":
+            viewer_settings["BOT_PERSONALITY"] = value
+            save_viewer_settings()
+            await update.effective_message.reply_text("Личность бота сохранена.")
+        elif section == "humor":
+            viewer_settings["HUMOR_STYLE"] = value
+            save_viewer_settings()
+            await update.effective_message.reply_text("Стиль юмора сохранён.")
+        elif section == "system":
+            await update.effective_message.reply_text(await _save_prompt(value))
+        elif section == "style":
+            allowed = {"CHATTINESS", "SARCASM_LEVEL"}
+            for item in value.split(","):
+                if "=" in item:
+                    key, val = item.split("=", 1)
+                    if key.strip().upper() in allowed:
+                        viewer_settings[key.strip().upper()] = val.strip()
+            save_viewer_settings()
+            await update.effective_message.reply_text("Стиль ответа сохранён.")
+        return
     if user_id not in prompt_editors:
         return
     try:
@@ -964,6 +998,32 @@ COMMANDS = [
 ]
 
 
+async def prompt_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await authorize(update, admin=True): return
+    section = query.data.split(":", 1)[1]
+    uid = update.effective_user.id
+    if section == "personality":
+        current = viewer_settings.get("BOT_PERSONALITY", os.environ.get("BOT_PERSONALITY", ""))
+        prompt_section_pending[uid] = section
+        reply = f"Личность сейчас:\n{current}\n\nОтправь новый текст одним сообщением, чтобы заменить."
+    elif section == "humor":
+        current = viewer_settings.get("HUMOR_STYLE", os.environ.get("HUMOR_STYLE", ""))
+        prompt_section_pending[uid] = section
+        reply = f"Стиль юмора сейчас:\n{current}\n\nОтправь новый текст одним сообщением, чтобы заменить."
+    elif section == "system":
+        prompt_section_pending[uid] = section
+        current = PROMPT_FILE.read_text(encoding="utf-8")
+        reply = current[:3500] + ("\n…" if len(current) > 3500 else "") + "\n\nОтправь новый system prompt одним сообщением."
+    elif section == "style":
+        prompt_section_pending[uid] = section
+        reply = "Текущие CHATTINESS=" + viewer_settings.get("CHATTINESS", os.environ.get("CHATTINESS", "0.6")) + ", SARCASM_LEVEL=" + viewer_settings.get("SARCASM_LEVEL", os.environ.get("SARCASM_LEVEL", "1")) + ". Отправь: CHATTINESS=0.6, SARCASM_LEVEL=1"
+    else:
+        reply = "\n\n".join(profile_status(n) for n in bot_configs) or "Профилей пока нет. Создать профиль: /addbot."
+    await query.message.reply_text(reply)
+
+
 async def viewer_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1074,6 +1134,7 @@ def main():
         ("cancel", cmd_cancel), ("resetprompt", cmd_resetprompt),
     ):
         app.add_handler(CommandHandler(command, callback))
+    app.add_handler(CallbackQueryHandler(prompt_callback, pattern=r"^prompt:"))
     app.add_handler(CallbackQueryHandler(viewer_callback, pattern=r"^viewer:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt_text))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_prompt_document))
