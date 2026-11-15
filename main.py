@@ -1150,9 +1150,17 @@ async def connect_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         auth_processes[_runtime_key(name)] = proc
         await query.edit_message_text(
             f"Подключаю Twitch-профиль {name}. Следуй инструкции и коду, которые пришлю следующим сообщением.")
-        asyncio.create_task(_forward_auth_output(name, proc, update.effective_chat.id, ctx.bot))
+        asyncio.create_task(_forward_auth_output(
+            name, proc, update.effective_chat.id, ctx.bot, _runtime_key(name), DATA_DIR))
     except Exception as exc:
         auth_processes.pop(_runtime_key(name), None)
+        if "proc" in locals() and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
         await query.edit_message_text(f"Не удалось начать авторизацию: {type(exc).__name__}")
 
 
