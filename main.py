@@ -1488,7 +1488,7 @@ def main():
     app.add_handler(CallbackQueryHandler(scoped_handler(prompt_callback), pattern=r"^prompt:"))
     app.add_handler(CallbackQueryHandler(scoped_handler(connect_callback), pattern=r"^connect\|"))
     app.add_handler(CallbackQueryHandler(scoped_handler(viewer_callback), pattern=r"^viewer:"))
-    app.add_handler(CallbackQueryHandler(scoped_handler(manual_callback), pattern=r"^(manual:|sms:)"))
+    app.add_handler(CallbackQueryHandler(scoped_handler(manual_callback), pattern=r"^(manual:|sms:|mch\|)"))
     app.add_handler(CallbackQueryHandler(scoped_handler(watch_ack_callback), pattern=r"^watch:ack\|"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, scoped_handler(handle_prompt_text)))
     app.add_handler(MessageHandler(filters.Document.ALL, scoped_handler(handle_prompt_document)))
