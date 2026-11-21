@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sys
+import uuid
 from pathlib import Path
 
 import httpx
@@ -56,7 +57,8 @@ prompt_buffers = {}
 bot_configs = {}
 watcher_task = None
 app_token = {"value": None}
-data = {"subs": {}, "live": {}, "users": {}, "banned_users": []}
+data = {"subs": {}, "live": {}, "users": {}, "banned_users": [], "watch_acknowledged": {}, "watch_notified": {}, "manual_targets": {}}
+sms_drafts = {}
 profile_wizards = {}
 prompt_section_pending = {}
 BOT_CONFIG_FILE = DATA_DIR / "bots.json"
@@ -225,7 +227,7 @@ async def get_app_token(client):
 
 
 async def fetch_live(logins):
-    live = set()
+    live = {}
     async with httpx.AsyncClient(timeout=15) as client:
         if not app_token["value"]:
             await get_app_token(client)
@@ -240,7 +242,8 @@ async def fetch_live(logins):
                 response = await client.get("https://api.twitch.tv/helix/streams", params=params, headers=headers)
             response.raise_for_status()
             for stream in response.json().get("data", []):
-                live.add(stream["user_login"].lower())
+                login = stream["user_login"].lower()
+                live[login] = {"id": str(stream.get("id", "")), "started_at": stream.get("started_at", "")}
     return live
 
 
@@ -250,14 +253,31 @@ async def watcher(app):
             logins = list(data.get("subs", {}).keys())
             if logins:
                 live_now = await fetch_live(logins)
+                notified = data.setdefault("watch_notified", {})
                 for login in logins:
-                    was_live = data.setdefault("live", {}).get(login, False)
-                    is_live = login in live_now
-                    if is_live and not was_live:
-                        for chat_id in list(data["subs"].get(login, [])):
-                            await app.bot.send_message(chat_id,
-                                f"🔴 {login} начал стрим!\nhttps://twitch.tv/{login}")
-                    data["live"][login] = is_live
+                    stream = live_now.get(login)
+                    if not stream:
+                        data.setdefault("live", {})[login] = False
+                        continue
+                    stream_id = stream.get("id") or stream.get("started_at")
+                    data.setdefault("live", {})[login] = stream_id
+                    if not stream_id:
+                        continue
+                    for chat_id in list(data["subs"].get(login, [])):
+                        chat_key = str(chat_id)
+                        sent_for_user = notified.setdefault(chat_key, {})
+                        acknowledged = data.setdefault("watch_acknowledged", {}).setdefault(chat_key, {})
+                        if sent_for_user.get(login) == stream_id or acknowledged.get(login) == stream_id:
+                            continue
+                        await app.bot.send_message(
+                            chat_id,
+                            f"🔴 {login} начал стрим!\nhttps://twitch.tv/{login}",
+                            reply_markup=InlineKeyboardMarkup([[
+                                InlineKeyboardButton("Понял", callback_data=f"watch:ack|{login}|{stream_id}")
+                            ]]),
+                        )
+                        sent_for_user[login] = stream_id
+                        save()
                 save()
         except httpx.HTTPStatusError as exc:
             # Не логируем URL запроса: Twitch credentials передаются при получении app token.
@@ -281,6 +301,7 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/viewer_status имя — состояние профиля; без имени — все профили\n"
         "/notepad — изменить system prompt, Twitch-логин, каналы и настройки Viewer\n\n"
         "Уведомления о стримах: /watch, /unwatch, /list.\n"
+        "/message — выбрать профиль для ручной отправки; /sms текст — подготовить сообщение с подтверждением.\n"
         "Управление доступно в личном чате; профили и настройки у каждого свои.\n"
         "Список команд доступен через меню слева от поля ввода.")
 
@@ -303,8 +324,34 @@ async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "Уведомления о стримах\n"
         "/watch логин — получать сообщение, когда стример начнёт эфир.\n"
         "/unwatch логин — отключить уведомления. /list — показать подписки.\n\n"
+        "/message — выбрать профиль и канал для ручной отправки. Затем /sms текст покажет предпросмотр "
+        "с кнопками «Отправить» и «Отмена». Команда обрабатывает только указанный текст и не перехватывает /on или /off.\n\n"
         "Каждый пользователь управляет своими профилями в личном чате с ботом."
     )
+
+
+async def watch_ack_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await authorize(update): return
+    parts = query.data.split("|")
+    if len(parts) != 3:
+        return
+    login, stream_id = parts[1], parts[2]
+    chat_key = str(update.effective_chat.id)
+    if update.effective_chat.id not in data.setdefault("subs", {}).get(login, []):
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("Подписка на этого стримера уже отключена.")
+        return
+    acknowledged = data.setdefault("watch_acknowledged", {}).setdefault(chat_key, {})
+    if acknowledged.get(login) == stream_id:
+        await query.edit_message_reply_markup(reply_markup=None)
+        return
+    acknowledged[login] = stream_id
+    data.setdefault("watch_notified", {}).setdefault(chat_key, {})[login] = stream_id
+    save()
+    await query.edit_message_reply_markup(reply_markup=None)
+    await query.message.reply_text("Принято. Для этого эфира повторных уведомлений не будет.")
 
 
 async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -313,6 +360,9 @@ async def cmd_watch(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Формат: /watch ник_стримера или ссылка на Twitch")
         return
     login = parse_login(ctx.args[0])
+    if not re.fullmatch(r"[a-z0-9_]{1,25}", login):
+        await update.effective_message.reply_text("Не распознал Twitch-логин. Укажи ник или ссылку на канал.")
+        return
     chat_id = update.effective_chat.id
     subscribers = data.setdefault("subs", {}).setdefault(login, [])
     if chat_id not in subscribers:
@@ -344,6 +394,162 @@ async def cmd_list(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "Твои подписки:\n" + "\n".join(mine) if mine else "Подписок пока нет.")
 
+
+
+async def cmd_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update): return
+    if not bot_configs:
+        await update.effective_message.reply_text("Сначала создай Twitch-профиль командой /addbot.")
+        return
+    buttons = [[InlineKeyboardButton(
+        f"#{cfg.get('id', '?')} · {name} · {cfg.get('username', 'без логина')}",
+        callback_data=f"manual:profile|{name}",
+    )] for name, cfg in bot_configs.items()]
+    await update.effective_message.reply_text(
+        "Выбери профиль, от имени которого будут отправляться сообщения:",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def cmd_sms(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not await authorize(update): return
+    user_key = str(update.effective_user.id)
+    target = data.setdefault("manual_targets", {}).get(user_key)
+    if not target:
+        await update.effective_message.reply_text("Сначала выбери профиль командой /message.")
+        return
+    profile = target.get("profile", "")
+    channel = target.get("channel", "")
+    if profile not in bot_configs or channel not in bot_configs[profile].get("channels", []):
+        data["manual_targets"].pop(user_key, None)
+        save()
+        await update.effective_message.reply_text("Выбранный профиль или канал больше недоступен. Выбери его заново: /message.")
+        return
+    message = " ".join(ctx.args).strip()
+    if not message:
+        await update.effective_message.reply_text("Формат: /sms текст сообщения. После этого появится предпросмотр.")
+        return
+    if "\n" in message or "\r" in message or len(message) > 500:
+        await update.effective_message.reply_text("Сообщение должно быть одной строкой длиной не более 500 символов.")
+        return
+    draft_id = uuid.uuid4().hex[:16]
+    sms_drafts[draft_id] = {
+        "user_id": update.effective_user.id,
+        "profile": profile,
+        "channel": channel,
+        "text": message,
+        "sending": False,
+    }
+    cfg = bot_configs[profile]
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Отправить", callback_data=f"sms:send|{draft_id}"),
+        InlineKeyboardButton("Отмена", callback_data=f"sms:cancel|{draft_id}"),
+    ]])
+    await update.effective_message.reply_text(
+        f"Предпросмотр сообщения в twitch.tv/{channel} от аккаунта {cfg.get('username', profile)}:\n\n{message}",
+        reply_markup=keyboard,
+    )
+
+
+async def _send_manual_twitch_message(profile: str, channel: str, message: str):
+    import aiohttp
+    from twitch_auth import AuthError, TokenStore, TwitchAuth
+    from twitch_client import TwitchChatClient
+
+    async def ignore_chat_message(_message):
+        return None
+
+    token_path = _bot_token_path(profile)
+    if not token_path.exists():
+        raise AuthError(f"У профиля {profile} нет Twitch-токена. Подключи его командой /connect {profile}.")
+    async with aiohttp.ClientSession() as session:
+        auth = TwitchAuth(CLIENT_ID, CLIENT_SECRET, TokenStore(token_path), session)
+        await auth.ensure_valid()
+        client = TwitchChatClient(session, auth, (channel,), ignore_chat_message)
+        await client.resolve_channels()
+        result = await client.send_message(channel, message)
+        if not result.ok:
+            raise RuntimeError(f"Twitch не отправил сообщение: {result.reason or 'ошибка отправки'} (HTTP {result.status}).")
+        return result
+
+
+async def manual_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    if not await authorize(update): return
+    parts = query.data.split("|")
+    user_key = str(update.effective_user.id)
+
+    if parts[0] == "manual:profile":
+        name = parts[1] if len(parts) > 1 else ""
+        cfg = bot_configs.get(name)
+        if not cfg:
+            await query.edit_message_text("Профиль не найден. Открой /message и выбери профиль снова.")
+            return
+        channels = cfg.get("channels", [])
+        if not channels:
+            await query.edit_message_text(f"У профиля {name} нет каналов. Добавь канал через /setchannel.")
+            return
+        if len(channels) > 1:
+            buttons = [[InlineKeyboardButton(
+                channel, callback_data=f"mch|{name}|{channel}"
+            )] for channel in channels]
+            await query.edit_message_text(
+                f"Профиль {name} выбран. В нём несколько каналов — выбери, куда писать:",
+                reply_markup=InlineKeyboardMarkup(buttons),
+            )
+            return
+        channel = channels[0]
+        data.setdefault("manual_targets", {})[user_key] = {"profile": name, "channel": channel}
+        save()
+        await query.edit_message_text(
+            f"Выбран профиль {name}, канал {channel}. Для каждого сообщения отправляй /sms текст."
+        )
+        return
+
+    if parts[0] == "mch":
+        if len(parts) != 3:
+            await query.edit_message_text("Не удалось определить канал. Выбери профиль заново: /message.")
+            return
+        name, channel = parts[1], parts[2]
+        cfg = bot_configs.get(name)
+        if not cfg or channel not in cfg.get("channels", []):
+            await query.edit_message_text("Профиль или канал изменился. Выбери его снова: /message.")
+            return
+        data.setdefault("manual_targets", {})[user_key] = {"profile": name, "channel": channel}
+        save()
+        await query.edit_message_text(
+            f"Выбран профиль {name}, канал {channel}. Для каждого сообщения отправляй /sms текст."
+        )
+        return
+
+    draft_id = parts[1] if len(parts) > 1 else ""
+    draft = sms_drafts.get(draft_id)
+    if not draft or draft.get("user_id") != update.effective_user.id:
+        await query.edit_message_text("Черновик уже закрыт или устарел. Создай новый командой /sms текст.")
+        return
+    if parts[0] == "sms:cancel":
+        sms_drafts.pop(draft_id, None)
+        await query.edit_message_text("Сообщение отменено.")
+        return
+    if parts[0] != "sms:send":
+        return
+    if draft.get("sending"):
+        await query.edit_message_text("Отправка уже выполняется.")
+        return
+    draft["sending"] = True
+    try:
+        await _send_manual_twitch_message(draft["profile"], draft["channel"], draft["text"])
+    except Exception as exc:
+        sms_drafts.pop(draft_id, None)
+        await query.edit_message_text(
+            f"Не удалось отправить сообщение: {exc}\nЧерновик закрыт. Если нужно, создай новый через /sms текст."
+        )
+        return
+    sms_drafts.pop(draft_id, None)
+    await query.edit_message_text(
+        f"Сообщение отправлено в twitch.tv/{draft['channel']} от профиля {draft['profile']}."
+    )
 
 def _valid_bot_name(value):
     value = value.strip().lower()
@@ -1087,6 +1293,8 @@ COMMANDS = [
     BotCommand("watch", "Следить за стримером"),
     BotCommand("unwatch", "Отключить уведомления"),
     BotCommand("list", "Показать подписки"),
+    BotCommand("message", "Выбрать профиль для ручного сообщения"),
+    BotCommand("sms", "Подготовить сообщение с подтверждением"),
 ]
 
 
@@ -1266,6 +1474,7 @@ def main():
     for command, callback in (
         ("start", cmd_start), ("instruction", cmd_help), ("help", cmd_help),
         ("watch", cmd_watch), ("unwatch", cmd_unwatch), ("list", cmd_list),
+        ("message", cmd_message), ("sms", cmd_sms),
         ("addbot", cmd_addbot), ("setchannel", cmd_setchannel), ("bots", cmd_bots),
         ("viewer_auth", cmd_viewer_auth), ("connect", cmd_viewer_auth),
         ("viewer_on", cmd_viewer_on), ("on", cmd_viewer_on),
@@ -1279,6 +1488,8 @@ def main():
     app.add_handler(CallbackQueryHandler(scoped_handler(prompt_callback), pattern=r"^prompt:"))
     app.add_handler(CallbackQueryHandler(scoped_handler(connect_callback), pattern=r"^connect\|"))
     app.add_handler(CallbackQueryHandler(scoped_handler(viewer_callback), pattern=r"^viewer:"))
+    app.add_handler(CallbackQueryHandler(scoped_handler(manual_callback), pattern=r"^(manual:|sms:)"))
+    app.add_handler(CallbackQueryHandler(scoped_handler(watch_ack_callback), pattern=r"^watch:ack\|"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, scoped_handler(handle_prompt_text)))
     app.add_handler(MessageHandler(filters.Document.ALL, scoped_handler(handle_prompt_document)))
     app.run_polling()
