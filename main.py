@@ -343,6 +343,10 @@ async def watch_ack_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(reply_markup=None)
         await query.message.reply_text("Подписка на этого стримера уже отключена.")
         return
+    if data.setdefault("live", {}).get(login) != stream_id:
+        await query.edit_message_reply_markup(reply_markup=None)
+        await query.message.reply_text("Это уведомление уже устарело; оно не изменит слежение за текущим эфиром.")
+        return
     acknowledged = data.setdefault("watch_acknowledged", {}).setdefault(chat_key, {})
     if acknowledged.get(login) == stream_id:
         await query.edit_message_reply_markup(reply_markup=None)
